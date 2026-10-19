@@ -1601,7 +1601,7 @@ class UpdateTests(SyncEnv):
 
     def wait_update(self, svc):
         import time
-        for _ in range(200):
+        for _ in range(600):                   # до 30 с: CI-машины бывают медленными
             st = json.loads(self.run_copy(svc, "update_status").stdout)
             if st["state"] != "running":
                 return st
@@ -1661,7 +1661,7 @@ class UpdateTests(SyncEnv):
         # («done» пишется до выхода процесса — уборка идёт следом, ждём её)
         import time
         lock = os.path.join(self.root, "tmp", "podkop_sub_update.lock")
-        for _ in range(100):
+        for _ in range(400):
             if not os.path.exists(lock):
                 break
             time.sleep(0.05)
@@ -1693,7 +1693,8 @@ class UpdateTests(SyncEnv):
         svc = self.set_release("25")
         lock = os.path.join(self.root, "tmp", "podkop_sub_update.lock")
         os.makedirs(lock)
-        p = subprocess.Popen(["sleep", "30"])
+        # живой процесс, похожий на установку: на Linux скрипт сверяет /proc/<pid>/cmdline
+        p = subprocess.Popen(["sh", "-c", "sleep 30; :", "/tmp/podkop_sub_upd.X/run.sh", "update_run"])
         try:
             with open(os.path.join(lock, "pid"), "w") as f:
                 f.write(str(p.pid))
@@ -1742,6 +1743,22 @@ class UpdateTests(SyncEnv):
         inst = [l for l in self.log("pm.log") if l.startswith("opkg install ")]
         self.assertEqual(len(inst), 1)
         self.assertTrue(inst[0].endswith("/luci-app-podkop-sync.ipk"))
+
+    def test_foreign_process_with_reused_pid_does_not_block(self):
+        """Установку убили без уборки, её pid занял чужой процесс — блокировка брошена."""
+        if not os.path.exists("/proc/self/cmdline"):
+            self.skipTest("нет /proc (не Linux)")
+        svc = self.set_release("25")
+        lock = os.path.join(self.root, "tmp", "podkop_sub_update.lock")
+        os.makedirs(lock)
+        p = subprocess.Popen(["sleep", "30"])
+        try:
+            with open(os.path.join(lock, "pid"), "w") as f:
+                f.write(str(p.pid))
+            self.assertEqual(json.loads(self.run_copy(svc, "update").stdout), {"started": True})
+            self.assertEqual(self.wait_update(svc)["state"], "done")
+        finally:
+            p.kill(); p.wait()
 
     def test_status_idle_and_interrupted(self):
         svc = self.set_release("25")

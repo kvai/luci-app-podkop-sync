@@ -992,9 +992,10 @@ upd_running() {
 	[ -d "$UPD_LOCK" ] || return 1
 	pid=$(cat "$UPD_LOCK/pid" 2>/dev/null)
 	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
-	# установка, убитая без уборки (OOM), могла отдать свой pid другому процессу
+	# установка, убитая без уборки (OOM), могла отдать свой pid другому процессу.
+	# Владелец блокировки — «podkop_sub_service update» или «…/podkop_sub_upd.*/run.sh update_run».
 	[ -r "/proc/$pid/cmdline" ] || return 0
-	tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q 'update_run'
+	tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q 'podkop_sub.* update'
 }
 
 cmd_check_update() {

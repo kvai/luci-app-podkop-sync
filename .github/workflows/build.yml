@@ -80,6 +80,14 @@ jobs:
           pkg="$(find artifacts -name 'luci-app-podkop-sync*.${{ matrix.ext }}' | head -1)"
           [ -n "$pkg" ] || { echo "пакет .${{ matrix.ext }} не собран"; exit 1; }
           cp -v "$pkg" artifacts/luci-app-podkop-sync.${{ matrix.ext }}
+          # Описание для кнопки «Обновить» в LuCI: версия и контрольная сумма пакета.
+          # Роутер сверяет сумму скачанного пакета — недокачанный или ещё не
+          # опубликованный файл не встанет.
+          ver="$(sed -n 's/^PKG_VERSION:=//p' luci-app-podkop-sync/Makefile)-r${GITHUB_RUN_NUMBER}"
+          { echo "version=$ver"
+            echo "sha256=$(sha256sum artifacts/luci-app-podkop-sync.${{ matrix.ext }} | cut -d' ' -f1)"
+          } > artifacts/luci-app-podkop-sync.${{ matrix.ext }}.info
+          cat artifacts/luci-app-podkop-sync.${{ matrix.ext }}.info
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v6
@@ -90,6 +98,10 @@ jobs:
 
       # Публикуем rolling-релиз 'latest' со стабильными именами .ipk и .apk,
       # чтобы install.sh качал нужный формат по постоянному URL.
+      # Сначала пакет, отдельным шагом потом описание (.info): роутер узнаёт о новой
+      # версии только из описания, к этому моменту пакет уже на месте. Если сборку
+      # прервут между шагами, описание останется прежним и сумма не совпадёт —
+      # роутер ничего не поставит и попросит повторить позже.
       - name: Publish rolling release 'latest'
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v3
@@ -98,3 +110,12 @@ jobs:
           name: latest
           prerelease: true
           files: artifacts/luci-app-podkop-sync.${{ matrix.ext }}
+
+      - name: Publish update info
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: latest
+          name: latest
+          prerelease: true
+          files: artifacts/luci-app-podkop-sync.${{ matrix.ext }}.info

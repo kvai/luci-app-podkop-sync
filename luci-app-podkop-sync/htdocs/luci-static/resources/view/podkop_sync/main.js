@@ -10,6 +10,10 @@
 /* urltest: человек согласился перевести целевую секцию podkop в режим URLTest */
 var callSync = rpc.declare({ object: 'luci.podkop_sub', method: 'sync', params: [ 'urltest' ] });
 var callStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'status' });
+/* обновление самого плагина из GitHub Release */
+var callCheckUpdate = rpc.declare({ object: 'luci.podkop_sub', method: 'check_update' });
+var callUpdate = rpc.declare({ object: 'luci.podkop_sub', method: 'update' });
+var callUpdateStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'update_status' });
 
 /* ВАЖНО: данные из подписки и статуса передаём в E() только МАССИВОМ детей.
    Строка третьим аргументом уходит в innerHTML, и имя/хост ноды из чужой
@@ -72,6 +76,9 @@ var PKS_CSS =
 	   высоту обычной строки, чтобы буквы не выступали за его границы. */
 	'.pks-head h2{margin:0;padding:0;min-height:1.2em;display:flex;align-items:center;gap:10px}' +
 	'.pks-title{display:block;line-height:1.2;text-box:trim-both ex alphabetic}' +
+	'.pks-upd{font-size:12px;font-weight:400;display:inline-flex;align-items:center;gap:8px;white-space:nowrap}' +
+	'.pks-upd .btn{font-size:12px;padding:2px 10px;line-height:1.4;min-height:0}' +
+	'.pks-upd-off{opacity:.7}' +
 	'.pks-ver{font-size:12px;font-weight:400;line-height:1;color:#fff;background:tomato;border:1px solid tomato;border-radius:5px;padding:3px 6px;white-space:nowrap}' +
 	'.pks-card{border:1px solid rgba(128,128,128,.2);border-radius:10px;background:rgba(128,128,128,.04);padding:14px 16px;margin:0 0 14px}' +
 	'.pks-card>.pks-bar{border-bottom:1px solid rgba(128,128,128,.2);padding-bottom:10px;margin:0 0 4px}' +
@@ -239,6 +246,108 @@ function askSectionMode() {
 			]);
 		});
 	});
+}
+
+/* Перезагрузить страницу с новым кодом. LuCI подгружает файл страницы отдельным
+   запросом, и браузер берёт его из кэша даже после Cmd+Shift+R. Поэтому сначала
+   перекачиваем его по тому же адресу в обход кэша, потом перезагружаем страницу. */
+function reloadFresh() {
+	var url = L.env.base_url + '/view/podkop_sync/main.js' +
+		(L.env.resource_version ? '?v=' + L.env.resource_version : '');
+	return fetch(url, { cache: 'reload', credentials: 'same-origin' })
+		.catch(function() {})
+		.then(function() { window.location.reload(); });
+}
+
+/* Установка новой версии: запуск на роутере и опрос, пока не закончится. Во время
+   установки rpcd перезапускается, отдельные запросы могут не пройти — спрашиваем снова. */
+function runUpdate(info) {
+	ui.showModal(_('Обновление Podkop Sync…'), [
+		E('p', { 'class': 'spinning', 'id': 'pks-upd-note' }, [ _('Скачивание и установка, обычно до минуты…') ])
+	]);
+	function wait(left) {
+		return new Promise(function(resolve) { window.setTimeout(resolve, 2000); })
+			.then(function() { return callUpdateStatus().catch(function() { return { state: 'running' }; }); })
+			.then(function(st) {
+				st = st || {};
+				if (st.state === 'running' && left > 0) {
+					if (st.message)
+						dom.content(document.getElementById('pks-upd-note'), [ String(st.message) ]);
+					return wait(left - 1);
+				}
+				return st;
+			});
+	}
+	/* Запуск не прошёл (нет прав, rpcd недоступен) — сразу ошибка: иначе опрос показал
+	   бы состояние прошлой установки и ложное «Готово». */
+	return callUpdate().then(function(r) {
+		r = r || {};
+		if (r.started || r.running)
+			return wait(90);
+		return callUpdateStatus().catch(function() { return {}; }).then(function(st) {
+			return { state: 'error', message: (st && st.state === 'error' && st.message) || _('Не удалось запустить обновление.') };
+		});
+	}, function(e) {
+		return { state: 'error', message: _('Не удалось запустить обновление') + ': ' + e };
+	}).then(function(st) {
+		if (st.state === 'done') {
+			dom.content(document.getElementById('pks-upd-note'), [ _('Готово, перезагружаю страницу…') ]);
+			return reloadFresh();
+		}
+		ui.hideModal();
+		var msg = (st.state === 'running')
+			? _('Обновление всё ещё идёт. Обновите страницу через минуту.')
+			: String(st.message || _('Обновление не удалось.'));
+		ui.addNotification(null, E('p', {}, [ msg ]), st.state === 'running' ? 'info' : 'danger');
+	});
+}
+
+/* «Проверить обновление» под версией → «Доступно обновление» + «Обновить» или «Последняя версия».
+   Проверяется только по нажатию: роутер не ходит на GitHub при каждом открытии страницы. */
+function renderUpdateBox() {
+	var box = E('span', { 'class': 'pks-upd' });
+
+	function checkLink(label) {
+		return E('a', { 'href': '#', 'click': function(ev) { ev.preventDefault(); check(); } }, [ label ]);
+	}
+
+	function confirmUpdate(r) {
+		ui.showModal(_('Обновить Podkop Sync?'), [
+			E('p', {}, [ _('Установлена версия %s, доступна %s.').format(String(r.current || '?'), String(r.latest || '?')) ]),
+			E('p', {}, [ _('Настройки, подписки и ноды сохранятся, Podkop не перезапускается. После установки страница перезагрузится.') ]),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, [ _('Отмена') ]),
+				' ',
+				E('button', { 'class': 'btn cbi-button-apply', 'click': function(ev) { ev.target.disabled = true; runUpdate(r); } }, [ _('Обновить') ])
+			])
+		]);
+	}
+
+	function check() {
+		dom.content(box, [ E('span', { 'class': 'pks-upd-off' }, [ _('Проверка…') ]) ]);
+		return callCheckUpdate().catch(function(e) { return { error: String(e) }; }).then(function(r) {
+			r = r || {};
+			if (r.error) {
+				dom.content(box, [
+					E('span', { 'class': 'pks-upd-off', 'title': String(r.error) }, [ _('Не удалось проверить') ]),
+					checkLink(_('Ещё раз'))
+				]);
+			} else if (r.available) {
+				dom.content(box, [
+					E('span', { 'title': _('Установлена %s, доступна %s').format(String(r.current || '?'), String(r.latest || '?')) },
+						[ _('Доступно обновление') ]),
+					E('button', { 'class': 'btn cbi-button cbi-button-action', 'click': function() { confirmUpdate(r); } }, [ _('Обновить') ])
+				]);
+			} else {
+				dom.content(box, [
+					E('span', { 'class': 'pks-upd-off', 'title': String(r.current || '') }, [ _('Последняя версия') ])
+				]);
+			}
+		});
+	}
+
+	dom.content(box, [ checkLink(_('Проверить обновление')) ]);
+	return box;
 }
 
 return view.extend({
@@ -437,7 +546,8 @@ return view.extend({
 				E('div', {}, [
 					E('h2', {}, [
 						E('span', { 'class': 'pks-title' }, [ 'Podkop Sync' ]),
-						status.version ? E('span', { 'class': 'pks-ver', 'title': _('Версия плагина') }, [ 'v' + String(status.version) ]) : ''
+						status.version ? E('span', { 'class': 'pks-ver', 'title': _('Версия плагина') }, [ 'v' + String(status.version) ]) : '',
+						renderUpdateBox()
 					]),
 					E('div', { 'class': 'pks-cap', 'style': 'margin:2px 0 0' },
 						_('Подписки и ручные ноды → секция podkop (URLTest).'))

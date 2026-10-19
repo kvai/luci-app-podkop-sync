@@ -6,6 +6,8 @@
 #   update_cron     Пересобрать задачу cron по значению podkop_sub.config.cron.
 #   status          Вывести JSON со статусом последнего обновления и списком нод.
 #   sections        Вывести JSON-массив секций /etc/config/podkop (для UI).
+#   check_update    Есть ли новая версия плагина в GitHub Release (JSON).
+#   update          Поставить новую версию плагина (в фоне); update_status — ход установки.
 #
 # Безопасность: все временные файлы — только в /tmp (tmpfs). Рабочий
 # /etc/config/podkop НЕ трогается, если скачивание упало или парсер вернул 0 нод.
@@ -916,6 +918,212 @@ cmd_status() {
 }
 
 # ---------------------------------------------------------------------------
+# Обновление самого плагина из GitHub Release 'latest' (кнопка в LuCI).
+# Рядом с пакетом в релизе лежит <пакет>.info: строки version=… и sha256=….
+# check_update  — JSON: текущая и последняя версии, есть ли обновление;
+# update        — запустить установку отдельным процессом (из копии скрипта:
+#                 пакет при установке заменяет и этот файл, и rpcd-обёртку);
+# update_status — JSON: как идёт установка (idle/running/done/error).
+# ---------------------------------------------------------------------------
+UPD_BASE="${PODKOP_SUB_UPD_BASE:-https://github.com/kvai/luci-app-podkop-sync/releases/download/latest}"
+UPD_DIR="$ROOT/tmp/podkop_sub_update"
+UPD_LOCK="$ROOT/tmp/podkop_sub_update.lock"
+UPD_VER="" UPD_SHA="" UPD_ERR=""
+
+# Формат пакета для этой системы: apk (25.12+) или ipk (opkg).
+upd_ext() {
+	case "$(pkg_manager)" in
+		apk) echo apk ;;
+		opkg) echo ipk ;;
+	esac
+}
+
+# $1 = url, $2 = куда, $3 = предельный размер, $4 = общий таймаут, с.
+# Только https, в том числе после редиректа. Код возврата — как у curl (22 — HTTP-ошибка).
+upd_fetch() {
+	curl -fsSL --connect-timeout 10 --max-time "$4" --max-redirs 5 \
+		--proto '=https' --proto-redir '=https' \
+		--max-filesize "$3" -o "$2" -- "$1" 2>/dev/null
+}
+
+# Скачать и проверить <пакет>.info → UPD_VER, UPD_SHA; при ошибке — UPD_ERR.
+upd_fetch_info() {
+	# своё имя у каждого процесса: проверку можно нажать, пока идёт установка
+	local f="$UPD_DIR/info.$$"
+	mkdir -p "$UPD_DIR" || { UPD_ERR="Нет места в /tmp"; return 1; }
+	local rc=0
+	upd_fetch "$UPD_BASE/luci-app-podkop-sync.$1.info" "$f" 4096 15 || rc=$?
+	if [ "$rc" = 22 ]; then
+		rm -f "$f"
+		UPD_ERR="В релизе пока нет сведений о версии — возможно, он сейчас публикуется. Попробуйте через пару минут."
+		return 1
+	elif [ "$rc" != 0 ]; then
+		rm -f "$f"
+		UPD_ERR="Не удалось связаться с GitHub — проверьте интернет на роутере."
+		return 1
+	fi
+	UPD_VER=$(sed -n 's/^version=//p' "$f" | head -n 1)
+	UPD_SHA=$(sed -n 's/^sha256=//p' "$f" | head -n 1)
+	rm -f "$f"
+	if ! printf '%s' "$UPD_VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$' || \
+	   ! printf '%s' "$UPD_SHA" | grep -qE '^[0-9a-f]{64}$'; then
+		UPD_ERR="В релизе нет сведений о версии — попробуйте позже."
+		return 1
+	fi
+	return 0
+}
+
+# Ключ для сравнения версий «1.2.3-r45»: числа с ведущими нулями.
+upd_key() {
+	printf '%s\n' "$1" | awk -F'[.]|-r' 'NF==4 && $1 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { printf "%06d%06d%06d%09d\n", $1, $2, $3, $4 }'
+}
+
+# Состояние установки для update_status (атомарно, через временный файл).
+upd_state() {
+	mkdir -p "$UPD_DIR" || return 1
+	printf '{"state":"%s","message":"%s","version":"%s"}\n' "$1" \
+		"$(printf '%s' "$2" | json_escape)" "$(printf '%s' "$3" | json_escape)" > "$UPD_DIR/state.tmp" \
+		&& mv "$UPD_DIR/state.tmp" "$UPD_DIR/state"
+}
+
+# Идёт ли установка: блокировка есть и её процесс жив.
+upd_running() {
+	local pid
+	[ -d "$UPD_LOCK" ] || return 1
+	pid=$(cat "$UPD_LOCK/pid" 2>/dev/null)
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+	# установка, убитая без уборки (OOM), могла отдать свой pid другому процессу
+	[ -r "/proc/$pid/cmdline" ] || return 0
+	tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q 'update_run'
+}
+
+cmd_check_update() {
+	local cur="$VERSION-r$RELEASE" ext avail=false ck lk
+	[ "$RELEASE" = dev ] && cur="$VERSION-dev"
+	ext=$(upd_ext)
+	if [ -z "$ext" ]; then
+		UPD_ERR="Не найден менеджер пакетов (apk/opkg)."
+	elif upd_fetch_info "$ext"; then
+		ck=$(upd_key "$cur"); lk=$(upd_key "$UPD_VER")
+		# сборка «dev» (файлы выложены вручную) — любая опубликованная версия считается обновлением
+		if [ -z "$ck" ] || { [ -n "$lk" ] && [ "$lk" \> "$ck" ]; }; then
+			avail=true
+		fi
+	fi
+	printf '{"current":"%s","latest":"%s","available":%s,"error":"%s"}\n' \
+		"$(printf '%s' "$cur" | json_escape)" "$(printf '%s' "$UPD_VER" | json_escape)" "$avail" \
+		"$(printf '%s' "$UPD_ERR" | json_escape)"
+}
+
+cmd_update() {
+	# mkdir атомарен; чужую блокировку снимаем, только если её процесс уже умер
+	if ! mkdir "$UPD_LOCK" 2>/dev/null; then
+		# владелец мог только что создать каталог и ещё не записать pid
+		[ -s "$UPD_LOCK/pid" ] || sleep 1
+		# брошенную блокировку забираем переименованием: из двух одновременных
+		# запросов mv удастся только одному
+		if upd_running || ! mv "$UPD_LOCK" "$UPD_LOCK.stale.$$" 2>/dev/null \
+		   || ! mkdir "$UPD_LOCK" 2>/dev/null; then
+			rm -rf "$UPD_LOCK.stale.$$"
+			echo '{"started":false,"running":true}'
+			return 0
+		fi
+		rm -rf "$UPD_LOCK.stale.$$"
+	fi
+	echo $$ > "$UPD_LOCK/pid"
+	# Копия скрипта и пакет — в новом каталоге с правами 0700: заранее подложить
+	# туда файл или ссылку нельзя.
+	local wd
+	wd=$(umask 077; mktemp -d "$ROOT/tmp/podkop_sub_upd.XXXXXX" 2>/dev/null) && cp "$0" "$wd/run.sh" || {
+		[ -n "$wd" ] && rm -rf "$wd"
+		rm -rf "$UPD_LOCK"
+		upd_state error "Нет места в /tmp для обновления." ""
+		echo '{"started":false,"running":false}'
+		return 0
+	}
+	upd_state running "Подготовка…" ""
+	# pid фонового процесса — сразу в блокировку, чтобы update_status не принял
+	# только что запущенную установку за оборвавшуюся
+	sh "$wd/run.sh" update_run "$wd" >/dev/null 2>&1 </dev/null &
+	echo $! > "$UPD_LOCK/pid"
+	echo '{"started":true}'
+}
+
+cmd_update_run() {
+	# $1 = рабочий каталог из cmd_update (копия скрипта, сюда же — пакет).
+	# Переменная глобальная: EXIT-trap срабатывает уже после выхода из функции.
+	UPD_WD="$1"
+	local wd="$1"
+	case "$wd" in "$ROOT"/tmp/podkop_sub_upd.*) ;; *) return 1 ;; esac
+	echo $$ > "$UPD_LOCK/pid"
+	# блокировку снимаем последней: сначала убираем за собой
+	trap 'rm -rf "$UPD_WD" "$UPD_DIR/info.$$"; rm -rf "$UPD_LOCK"' EXIT
+	trap 'exit 1' INT TERM
+	local ext pm pkg sum rc=0 why got
+	pm=$(pkg_manager); ext=$(upd_ext)
+	if [ -z "$ext" ]; then
+		upd_state error "Не найден менеджер пакетов (apk/opkg)." ""
+		return 1
+	fi
+	if ! upd_fetch_info "$ext"; then
+		upd_state error "$UPD_ERR" ""
+		return 1
+	fi
+	upd_state running "Скачивание…" "$UPD_VER"
+	pkg="$wd/luci-app-podkop-sync.$ext"
+	if ! upd_fetch "$UPD_BASE/luci-app-podkop-sync.$ext" "$pkg" 4194304 120; then
+		upd_state error "Не удалось скачать пакет — проверьте интернет на роутере." "$UPD_VER"
+		return 1
+	fi
+	sum=$(sha256sum "$pkg" 2>/dev/null | cut -d' ' -f1)
+	if [ "$sum" != "$UPD_SHA" ]; then
+		upd_state error "Скачанный пакет не совпал с описанием релиза — возможно, релиз ещё публикуется. Попробуйте через пару минут." "$UPD_VER"
+		log warn "update: checksum mismatch for $UPD_VER"
+		return 1
+	fi
+	upd_state running "Установка…" "$UPD_VER"
+	log info "update: installing $UPD_VER via $pm"
+	# Подписи ключом фидов OpenWrt у пакета нет (отсюда --allow-untrusted); подлинность
+	# держится на https до GitHub и контрольной сумме из того же релиза.
+	if [ "$pm" = apk ]; then
+		apk update >/dev/null 2>&1
+		apk add --allow-untrusted "$pkg" > "$wd/log" 2>&1 || rc=$?
+	else
+		opkg update >/dev/null 2>&1
+		opkg install "$pkg" > "$wd/log" 2>&1 || rc=$?
+	fi
+	if [ "$rc" != 0 ]; then
+		why=$(grep -v '^ *$' "$wd/log" 2>/dev/null | tail -n 1 | cut -c1-160)
+		upd_state error "Установка не удалась (код $rc). ${why}" "$UPD_VER"
+		log err "update: $pm failed (rc=$rc)"
+		return 1
+	fi
+	# Менеджер пакетов отвечает «успех» и тогда, когда ничего не поставил (та же
+	# версия уже стоит, отказ откатываться на старую) — сверяем установленный скрипт.
+	got=$(sed -n -e 's/^VERSION="\(.*\)"$/\1/p' "$ROOT/usr/libexec/podkop_sub_service" | head -n 1)-r$(sed -n -e 's/^RELEASE="\(.*\)"$/\1/p' "$ROOT/usr/libexec/podkop_sub_service" | head -n 1)
+	if [ "$got" != "$UPD_VER" ]; then
+		upd_state error "Менеджер пакетов не заменил плагин: установлена $got вместо $UPD_VER." "$UPD_VER"
+		log err "update: version after install is $got, expected $UPD_VER"
+		return 1
+	fi
+	upd_state done "Установлена версия $UPD_VER." "$UPD_VER"
+	log info "update: $UPD_VER installed"
+	return 0
+}
+
+cmd_update_status() {
+	if [ ! -f "$UPD_DIR/state" ]; then
+		echo '{"state":"idle","message":"","version":""}'
+		return 0
+	fi
+	# «running», а процесса нет — установка оборвалась (перезагрузка, нехватка памяти)
+	if grep -q '"state":"running"' "$UPD_DIR/state" && ! upd_running; then
+		upd_state error "Обновление прервалось — попробуйте ещё раз." ""
+	fi
+	cat "$UPD_DIR/state"
+}
+
+# ---------------------------------------------------------------------------
 # sections — JSON-массив имён секций из /etc/config/podkop
 # ---------------------------------------------------------------------------
 cmd_sections() {
@@ -938,8 +1146,12 @@ case "$1" in
 	status)      cmd_status ;;
 	sections)    cmd_sections ;;
 	check_deps)  check_deps ;;
+	check_update)  cmd_check_update ;;
+	update)        cmd_update ;;
+	update_run)    cmd_update_run "$2" ;;
+	update_status) cmd_update_status ;;
 	*)
-		echo "usage: $0 {sync|update_cron|status|sections|check_deps}" >&2
+		echo "usage: $0 {sync|update_cron|status|sections|check_deps|check_update|update|update_status}" >&2
 		exit 1
 		;;
 esac

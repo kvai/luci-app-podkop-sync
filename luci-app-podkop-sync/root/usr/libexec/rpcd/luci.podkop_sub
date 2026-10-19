@@ -8,7 +8,8 @@ case "$1" in
 	list)
 		# объявляем методы (конфиг читается из UCI). У sync необязательный urltest:
 		# человек согласился перевести целевую секцию podkop в режим URLTest.
-		echo '{ "sync": { "urltest": false }, "status": {}, "update_cron": {} }'
+		# check_update/update/update_status — обновление самого плагина из GitHub Release.
+		echo '{ "sync": { "urltest": false }, "status": {}, "update_cron": {}, "check_update": {}, "update": {}, "update_status": {} }'
 		;;
 	call)
 		case "$2" in
@@ -40,6 +41,9 @@ case "$1" in
 			update_cron)
 				"$SVC" update_cron >/dev/null 2>&1
 				echo '{ "ok": true }'
+				;;
+			check_update|update|update_status)
+				"$SVC" "$2"
 				;;
 			*)
 				echo '{ "error": "unknown method" }'

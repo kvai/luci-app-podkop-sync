@@ -94,6 +94,7 @@ config_list_foreach() {
 CURL = r'''#!/bin/sh
 # заглушка curl: http(s)://sub.test/NAME -> $STUB/subs/NAME, нет файла -> ошибка
 echo "$*" >> "$STUB/curl.log"
+[ -f "$STUB/net_down" ] && exit 6
 out=""; url=""
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -1547,6 +1548,211 @@ class CronTests(SyncEnv):
         self.write_db(d)
         self.run_svc("update_cron")
         self.assertTrue(self.cron()[0].startswith("0 4 * * *"))
+
+
+class UpdateTests(SyncEnv):
+    """Кнопка «Обновить» в LuCI: проверка версии в GitHub Release и установка пакета."""
+
+    def setUp(self):
+        super().setUp()
+        b = os.path.join(self.stub, "bin")
+        # apk-система: менеджер с базой; установка пишет аргументы и копирует пакет «в систему»
+        os.makedirs(os.path.join(self.root, "lib", "apk", "db"))
+        self._script(os.path.join(b, "apk"),
+                     '#!/bin/sh\necho "apk $*" >> "$STUB/pm.log"\n'
+                     '[ "$1" = add ] || exit 0\n[ -f "$STUB/pm_fail" ] && { echo "ERROR: unable to install"; exit 2; }\n'
+                     '[ -f "$STUB/pm_noop" ] && exit 0\n'
+                     'for a; do case "$a" in *.apk) cp "$a" "$STUB/installed.apk"; '
+                     'cp "$a" "$PODKOP_SUB_ROOT/usr/libexec/podkop_sub_service" ;; esac; done\nexit 0\n')
+        self.env["PODKOP_SUB_UPD_BASE"] = "https://gh.test/latest"
+        self.publish("1.2.2-r30")
+
+    @staticmethod
+    def pkg_body(version):
+        """«Пакет» = установленный скрипт с этой версией (заглушка apk кладёт его на место)."""
+        v, r = version.split("-r")
+        return ('VERSION="%s"\nRELEASE="%s"\n' % (v, r)).encode()
+
+    def publish(self, version, body=None, sha=None):
+        body = self.pkg_body(version) if body is None else body
+        import hashlib
+        with open(os.path.join(self.stub, "subs", "luci-app-podkop-sync.apk"), "wb") as f:
+            f.write(body)
+        with open(os.path.join(self.stub, "subs", "luci-app-podkop-sync.apk.info"), "w") as f:
+            f.write("version=%s\nsha256=%s\n" % (version, sha or hashlib.sha256(body).hexdigest()))
+
+    def set_release(self, rel):
+        """Подменить номер сборки в копии скрипта (как это делает CI)."""
+        import re
+        with open(SERVICE, encoding="utf-8") as f:
+            src = f.read()
+        svc = os.path.join(self.root, "svc_copy")
+        with open(svc, "w", encoding="utf-8") as f:
+            f.write(re.sub(r'^RELEASE=.*$', 'RELEASE="%s"' % rel, src, count=1, flags=re.M))
+        return svc
+
+    def run_copy(self, svc, *args):
+        return subprocess.run(["sh", svc] + list(args), env=self.env, capture_output=True, text=True, timeout=60)
+
+    def check(self, rel):
+        r = self.run_copy(self.set_release(rel), "check_update")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def wait_update(self, svc):
+        import time
+        for _ in range(200):
+            st = json.loads(self.run_copy(svc, "update_status").stdout)
+            if st["state"] != "running":
+                return st
+            time.sleep(0.05)
+        self.fail("установка не закончилась")
+
+    def test_newer_release_is_offered(self):
+        r = self.check("25")
+        self.assertEqual((r["current"], r["latest"], r["available"], r["error"]), ("1.2.2-r25", "1.2.2-r30", True, ""))
+
+    def test_same_or_older_release_is_not_offered(self):
+        self.assertFalse(self.check("30")["available"])
+        self.assertFalse(self.check("31")["available"])
+
+    def test_release_number_compares_as_number(self):
+        self.publish("1.2.2-r100", b"x")
+        self.assertTrue(self.check("99")["available"], "r100 новее r99, а не «меньше» как строка")
+        self.publish("1.10.0-r1", b"x")
+        self.assertTrue(self.check("99")["available"], "1.10 новее 1.2")
+
+    def test_dev_build_is_offered_any_release(self):
+        r = self.check("dev")
+        self.assertEqual(r["current"], "1.2.2-dev")
+        self.assertTrue(r["available"])
+
+    def test_no_network_is_reported(self):
+        self.flag("net_down")
+        r = self.check("25")
+        self.assertFalse(r["available"])
+        self.assertIn("GitHub", r["error"])
+
+    def test_garbage_info_is_rejected(self):
+        with open(os.path.join(self.stub, "subs", "luci-app-podkop-sync.apk.info"), "w") as f:
+            f.write('version=1.2.2-r30";rm -rf /\nsha256=zz\n')
+        r = self.check("25")
+        self.assertFalse(r["available"])
+        self.assertTrue(r["error"])
+
+    def test_only_https_with_size_limit(self):
+        self.check("25")
+        line = self.log("curl.log")[-1]
+        self.assertIn("--proto =https", line)
+        self.assertIn("--proto-redir =https", line)
+        self.assertIn("--max-filesize", line)
+        self.assertTrue(line.endswith("-- https://gh.test/latest/luci-app-podkop-sync.apk.info"))
+
+    def test_update_installs_checked_package(self):
+        svc = self.set_release("25")
+        self.assertEqual(json.loads(self.run_copy(svc, "update").stdout), {"started": True})
+        st = self.wait_update(svc)
+        self.assertEqual(st["state"], "done", st)
+        self.assertIn("1.2.2-r30", st["message"])
+        with open(os.path.join(self.stub, "installed.apk"), "rb") as f:
+            self.assertEqual(f.read(), self.pkg_body("1.2.2-r30"))
+        self.assertTrue(any(l.startswith("apk add --allow-untrusted ") for l in self.log("pm.log")))
+        # за собой не оставляет ни блокировки, ни копии скрипта, ни пакета
+        # («done» пишется до выхода процесса — уборка идёт следом, ждём её)
+        import time
+        lock = os.path.join(self.root, "tmp", "podkop_sub_update.lock")
+        for _ in range(100):
+            if not os.path.exists(lock):
+                break
+            time.sleep(0.05)
+        self.assertFalse(os.path.exists(lock))
+        left = sorted(os.listdir(os.path.join(self.root, "tmp", "podkop_sub_update")))
+        self.assertEqual(left, ["state"])
+        self.assertEqual([n for n in os.listdir(os.path.join(self.root, "tmp")) if n.startswith("podkop_sub_upd.")], [],
+                         "рабочий каталог с копией скрипта и пакетом удалён")
+
+    def test_checksum_mismatch_is_not_installed(self):
+        self.publish("1.2.2-r30", sha="0" * 64)
+        svc = self.set_release("25")
+        self.run_copy(svc, "update")
+        st = self.wait_update(svc)
+        self.assertEqual(st["state"], "error")
+        self.assertIn("не совпал", st["message"])
+        self.assertFalse(os.path.exists(os.path.join(self.stub, "installed.apk")))
+        self.assertFalse(any(l.startswith("apk add") for l in self.log("pm.log")))
+
+    def test_failed_install_is_reported(self):
+        self.flag("pm_fail")
+        svc = self.set_release("25")
+        self.run_copy(svc, "update")
+        st = self.wait_update(svc)
+        self.assertEqual(st["state"], "error")
+        self.assertIn("unable to install", st["message"])
+
+    def test_second_update_while_running_is_refused(self):
+        svc = self.set_release("25")
+        lock = os.path.join(self.root, "tmp", "podkop_sub_update.lock")
+        os.makedirs(lock)
+        p = subprocess.Popen(["sleep", "30"])
+        try:
+            with open(os.path.join(lock, "pid"), "w") as f:
+                f.write(str(p.pid))
+            self.assertEqual(json.loads(self.run_copy(svc, "update").stdout), {"started": False, "running": True})
+        finally:
+            p.kill(); p.wait()
+        # процесс умер — блокировка брошена, новая установка запускается
+        self.assertEqual(json.loads(self.run_copy(svc, "update").stdout), {"started": True})
+        self.assertEqual(self.wait_update(svc)["state"], "done")
+
+    def test_noop_install_is_not_reported_as_done(self):
+        """Менеджер ответил «успех», но плагин не заменил (та же версия, отказ откатываться)."""
+        self.flag("pm_noop")
+        with open(os.path.join(self.root, "usr", "libexec", "podkop_sub_service"), "wb") as f:
+            f.write(self.pkg_body("1.2.2-r25"))
+        svc = self.set_release("dev")
+        self.run_copy(svc, "update")
+        st = self.wait_update(svc)
+        self.assertEqual(st["state"], "error")
+        self.assertIn("1.2.2-r25 вместо 1.2.2-r30", st["message"])
+
+    def test_release_being_published_is_explained(self):
+        """Описания в релизе нет (HTTP-ошибка) — не «проверьте интернет», а «публикуется»."""
+        os.remove(os.path.join(self.stub, "subs", "luci-app-podkop-sync.apk.info"))
+        self.assertIn("публикуется", self.check("25")["error"])
+
+    def test_opkg_system_gets_ipk(self):
+        import shutil as sh
+        sh.rmtree(os.path.join(self.root, "lib", "apk"))
+        b = os.path.join(self.stub, "bin")
+        os.remove(os.path.join(b, "apk"))
+        self._script(os.path.join(b, "opkg"),
+                     '#!/bin/sh\necho "opkg $*" >> "$STUB/pm.log"\n[ "$1" = install ] || exit 0\n'
+                     'cp "$2" "$PODKOP_SUB_ROOT/usr/libexec/podkop_sub_service"\nexit 0\n')
+        import hashlib
+        body = self.pkg_body("1.2.2-r30")
+        with open(os.path.join(self.stub, "subs", "luci-app-podkop-sync.ipk"), "wb") as f:
+            f.write(body)
+        with open(os.path.join(self.stub, "subs", "luci-app-podkop-sync.ipk.info"), "w") as f:
+            f.write("version=1.2.2-r30\nsha256=%s\n" % hashlib.sha256(body).hexdigest())
+        self.assertTrue(self.check("25")["available"])
+        self.assertTrue(self.log("curl.log")[-1].endswith("/luci-app-podkop-sync.ipk.info"))
+        svc = self.set_release("25")
+        self.run_copy(svc, "update")
+        self.assertEqual(self.wait_update(svc)["state"], "done")
+        inst = [l for l in self.log("pm.log") if l.startswith("opkg install ")]
+        self.assertEqual(len(inst), 1)
+        self.assertTrue(inst[0].endswith("/luci-app-podkop-sync.ipk"))
+
+    def test_status_idle_and_interrupted(self):
+        svc = self.set_release("25")
+        self.assertEqual(json.loads(self.run_copy(svc, "update_status").stdout)["state"], "idle")
+        d = os.path.join(self.root, "tmp", "podkop_sub_update")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "state"), "w") as f:
+            f.write('{"state":"running","message":"Установка…","version":"1.2.2-r30"}\n')
+        st = json.loads(self.run_copy(svc, "update_status").stdout)
+        self.assertEqual(st["state"], "error")
+        self.assertIn("прервалось", st["message"])
 
 
 if __name__ == "__main__":

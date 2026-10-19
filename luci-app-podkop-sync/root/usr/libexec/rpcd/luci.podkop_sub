@@ -6,8 +6,9 @@ SVC="/usr/libexec/podkop_sub_service"
 
 case "$1" in
 	list)
-		# объявляем методы (без обязательных аргументов — конфиг читается из UCI)
-		echo '{ "sync": {}, "status": {}, "update_cron": {} }'
+		# объявляем методы (конфиг читается из UCI). У sync необязательный urltest:
+		# человек согласился перевести целевую секцию podkop в режим URLTest.
+		echo '{ "sync": { "urltest": false }, "status": {}, "update_cron": {} }'
 		;;
 	call)
 		case "$2" in
@@ -18,7 +19,13 @@ case "$1" in
 				# лежать. Ждём недолго и отдаём статус; если не успела, в нём будет
 				# "running": true, и интерфейс сам опрашивает статус до завершения.
 				# «force»: человек нажал кнопку, память об отвергнутом наборе не мешает.
-				( "$SVC" sync force >/dev/null 2>&1 & )
+				read -r input
+				mode="" u=""
+				. /usr/share/libubox/jshn.sh
+				[ -n "$input" ] || input='{}'
+				json_load "$input" 2>/dev/null && json_get_var u urltest
+				[ "$u" = 1 ] && mode="urltest"
+				( "$SVC" sync force $mode >/dev/null 2>&1 & )
 				sleep 1
 				i=0
 				while [ $i -lt 7 ] && [ -d /tmp/podkop_sub.lock ]; do

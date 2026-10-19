@@ -7,7 +7,8 @@
 'require form';
 
 /* ubus-методы провайдера luci.podkop_sub */
-var callSync = rpc.declare({ object: 'luci.podkop_sub', method: 'sync' });
+/* urltest: человек согласился перевести целевую секцию podkop в режим URLTest */
+var callSync = rpc.declare({ object: 'luci.podkop_sub', method: 'sync', params: [ 'urltest' ] });
 var callStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'status' });
 
 /* ВАЖНО: данные из подписки и статуса передаём в E() только МАССИВОМ детей.
@@ -201,7 +202,58 @@ function renderNodesPanel(nodes) {
 	]);
 }
 
+/* Ноды подписки podkop берёт только в режиме URLTest. Проверяем целевую секцию до
+   синхронизации (по свежему конфигу podkop) и, если режим другой, спрашиваем.
+   Промис: { urltest: bool } — запускать синхронизацию; null — не запускать. */
+function askSectionMode() {
+	var sec = uci.get('podkop_sub', 'config', 'section') || 'main';
+	uci.unload('podkop');
+	return uci.load('podkop').catch(function() { return null; }).then(function() {
+		/* нет podkop или секции — об этом скажет сама синхронизация */
+		if (!uci.get('podkop', sec))
+			return { urltest: false };
+		var mode = uci.get('podkop', sec, 'proxy_config_type') || '';
+		var ctype = uci.get('podkop', sec, 'connection_type') || '';
+		if (mode === 'urltest')
+			return { urltest: false };
+
+		if (ctype && ctype !== 'proxy') {
+			ui.showModal(_('Секция не в режиме прокси'), [
+				E('p', {}, [ _('Секция «%s» в Podkop имеет тип «%s» — ноды подписки ей не нужны. Выберите другую секцию в «Настройки → Применение» или переключите эту секцию в Podkop.').format(sec, ctype) ]),
+				E('div', { 'class': 'right' }, [
+					E('button', { 'class': 'btn', 'click': ui.hideModal }, [ _('Закрыть') ])
+				])
+			]);
+			return null;
+		}
+
+		return new Promise(function(resolve) {
+			ui.showModal(_('Секция не в режиме URLTest'), [
+				E('p', {}, [ _('Секция «%s» в Podkop сейчас в режиме «%s». Ноды из подписки Podkop берёт только в режиме URLTest.').format(sec, mode || _('не задан')) ]),
+				E('p', {}, [ _('Переключить? Режим сменится вместе с записью нод, Podkop перезапустится. Если на новых нодах он не поднимется, вернутся прежние режим и список.') ]),
+				E('div', { 'class': 'right' }, [
+					E('button', { 'class': 'btn', 'click': function() { ui.hideModal(); resolve(null); } }, [ _('Отмена') ]),
+					' ',
+					E('button', { 'class': 'btn cbi-button-apply', 'click': function() { resolve({ urltest: true }); } }, [ _('Переключить и обновить') ])
+				])
+			]);
+		});
+	});
+}
+
 return view.extend({
+	/* Обе формы страницы пишут в один конфиг podkop_sub. Стандартный handleSave
+	   сохраняет их параллельно, и общий uci-кэш отправлял одни и те же удаления
+	   дважды: второе падало с «uci/delete … Resource not found» (например, если
+	   снять галочку на свежей установке). Сохраняем формы по очереди. */
+	handleSave: function(ev) {
+		var maps = Array.prototype.slice.call(
+			document.getElementById('maincontent').querySelectorAll('.cbi-map'));
+		return maps.reduce(function(p, map) {
+			return p.then(function() { return dom.callClassMethod(map, 'save'); });
+		}, Promise.resolve());
+	},
+
 	load: function() {
 		return Promise.all([
 			uci.load('podkop_sub'),
@@ -310,6 +362,7 @@ return view.extend({
 		var statusBox = E('div', { 'id': 'podkop-status' }, renderStatusInner(status));
 		var nodesBox = renderNodesPanel(status.nodes);
 
+		var CANCELLED = {};
 		function onSyncNow() {
 			var self = this;
 			/* Сохраняем форму в uci-сессию и ДОЖИДАЕМСЯ настоящего commit'а
@@ -327,10 +380,14 @@ return view.extend({
 				return has ? uci.apply() : null;
 			}).then(function() {
 				try { ui.changes.renderChangeIndicator(); } catch (e) {}
+				return askSectionMode();
+			}).then(function(choice) {
+				if (!choice)
+					return CANCELLED;
 				ui.showModal(_('Обновление подписок…'), [
 					E('p', { 'class': 'spinning', 'id': 'pks-sync-note' }, _('Скачивание и разбор, подождите…'))
 				]);
-				return callSync();
+				return callSync(!!choice.urltest).then(function(res) { return res || {}; });
 			}).then(function(res) {
 				/* Синхронизация идёт на роутере отдельным процессом. Если она не успела
 				   за первые секунды (проверка конфига, перезапуск podkop — это до минуты),
@@ -347,8 +404,13 @@ return view.extend({
 						.then(function() { return callStatus().catch(function() { return { running: true }; }); })
 						.then(function(st) { return waitFinish(st, left - 1); });
 				}
+				if (res === CANCELLED)
+					return res;
 				return waitFinish(res || {}, 60);
 			}).then(function(res) {
+				/* человек отказался — окно вопроса уже закрыто или ещё показывает причину */
+				if (res === CANCELLED)
+					return;
 				ui.hideModal();
 				res = res || {};
 

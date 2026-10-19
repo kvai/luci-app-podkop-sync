@@ -130,6 +130,8 @@ N1 = ("vless://11111111-2222-4333-8444-555555555555@n1.example.net:443?encryptio
 N2 = ("vless://11111111-2222-4333-8444-555555555555@n2.example.net:443?encryption=none"
       "&fp=firefox&pbk=PBK_TWO&security=reality&sid=bb22&sni=www.example.org&type=tcp#%D0%94%D0%B2%D0%B0")
 STUB_NODE = "vless://11111111-2222-4333-8444-555555555555@0.0.0.0:1?type=tcp&security=none#App%20not%20supported"
+# нода, на которой заглушка podkop не поднимается
+BAD_NODE = "vless://11111111-2222-4333-8444-555555555555@bad.example.net:443?type=tcp&security=none&x=BADNODE#Bad"
 
 
 class SyncEnv(unittest.TestCase):
@@ -193,7 +195,7 @@ class SyncEnv(unittest.TestCase):
         # По умолчанию «недоступна» (код 3), чтобы прежние тесты проверяли путь с откатом.
         os.makedirs(os.path.join(self.root, "usr", "libexec"))
         self._script(os.path.join(self.root, "usr", "libexec", "podkop_sub_dryrun"),
-                     '#!/bin/sh\necho "$1" >> "$STUB/dryrun.log"\n[ -f "$STUB/preflight_on" ] || exit 3\n'
+                     '#!/bin/sh\necho "$1 $4" >> "$STUB/dryrun.log"\n[ -f "$STUB/preflight_on" ] || exit 3\n'
                      'if grep -q "BADNODE" "$2"; then echo "[info] building" > "$3.log"; '
                      'echo "[fatal] Node bad.example.net is not acceptable. Aborted." >> "$3.log"; exit 1; fi\nexit 0\n')
         self.db = os.path.join(self.root, "uci.json")
@@ -505,11 +507,136 @@ class SyncTests(SyncEnv):
         self.assertEqual(self.reloads(), 0)
         self.assertIn("Podkop выключен", self.status()[1])
 
-    def test_non_urltest_section_is_not_reloaded(self):
+    def test_non_urltest_section_stops_before_download(self):
+        """Секция не в URLTest: подписку не качаем, podkop не трогаем, сразу говорим, что делать."""
         self.set_opt("podkop", "main", "proxy_config_type", "url")
-        self.assertEqual(self.sync(), 0)
+        self.set_opt("podkop", "main", "urltest_proxy_links", [N1])
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.log("curl.log"), [], "подписка не скачивалась")
         self.assertEqual(self.reloads(), 0)
-        self.assertEqual(self.status()[0], "warn")
+        self.assertEqual(self.podkop_commits(), 0)
+        self.assertEqual(self.links(), [N1])
+        self.assertEqual(self.read_db()["podkop"]["main"]["proxy_config_type"], "url")
+        st, msg = self.status()
+        self.assertEqual(st, "error")
+        self.assertIn("URLTest", msg)
+        self.assertIn("«url»", msg)
+
+    def test_unset_mode_without_consent_stops(self):
+        d = self.read_db(); del d["podkop"]["main"]["proxy_config_type"]; self.write_db(d)
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.log("curl.log"), [])
+        self.assertIn("не задан", self.status()[1])
+
+    def test_switch_to_urltest_with_consent(self):
+        self.set_opt("podkop", "main", "proxy_config_type", "url")
+        r = self.run_svc("sync", "force", "urltest")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read_db()["podkop"]["main"]["proxy_config_type"], "urltest")
+        self.assertEqual(self.links(), [N1, N2])
+        self.assertEqual(self.reloads(), 1)
+        self.assertEqual(self.podkop_commits(), 1, "режим и ноды — одним commit")
+        st, msg = self.status()
+        self.assertEqual(st, "ok")
+        self.assertIn("переведена в режим URLTest", msg)
+
+    def test_switch_from_unset_mode(self):
+        d = self.read_db(); del d["podkop"]["main"]["proxy_config_type"]; self.write_db(d)
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 0)
+        self.assertEqual(self.read_db()["podkop"]["main"]["proxy_config_type"], "urltest")
+        self.assertEqual(self.links(), [N1, N2])
+
+    def test_switch_with_same_list_still_applies(self):
+        """Ноды уже записаны (например, прежней версией), режим не тот — переключаем и перезапускаем."""
+        self.set_opt("podkop", "main", "proxy_config_type", "url")
+        self.set_opt("podkop", "main", "urltest_proxy_links", [N1, N2])
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 0)
+        self.assertEqual(self.read_db()["podkop"]["main"]["proxy_config_type"], "urltest")
+        self.assertEqual(self.reloads(), 1)
+        self.assertIn("переведена в режим URLTest", self.status()[1])
+
+    def test_switch_rolls_back_mode_with_list(self):
+        """Podkop не поднялся на новых нодах — вернуть и прежний список, и прежний режим."""
+        self.set_opt("podkop", "main", "proxy_config_type", "url")
+        self.set_opt("podkop", "main", "urltest_proxy_links", [N1])
+        self.sub("one", N1 + "\n" + BAD_NODE + "\n")
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 1)
+        main = self.read_db()["podkop"]["main"]
+        self.assertEqual(main["proxy_config_type"], "url")
+        self.assertEqual(main["urltest_proxy_links"], [N1])
+        st, msg = self.status()
+        self.assertEqual(st, "error")
+        self.assertIn("возвращён прежний (url)", msg)
+
+    def test_switch_rollback_removes_mode_that_was_unset(self):
+        d = self.read_db(); del d["podkop"]["main"]["proxy_config_type"]
+        d["podkop"]["main"]["urltest_proxy_links"] = [N1]; self.write_db(d)
+        self.sub("one", N1 + "\n" + BAD_NODE + "\n")
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 1)
+        main = self.read_db()["podkop"]["main"]
+        self.assertNotIn("proxy_config_type", main)
+        self.assertEqual(main["urltest_proxy_links"], [N1])
+
+    def test_switch_preflight_checks_new_mode(self):
+        """Пробная сборка при переключении — в режиме URLTest; отказ ничего не меняет."""
+        self.set_opt("podkop", "main", "proxy_config_type", "url")
+        self.set_opt("podkop", "main", "urltest_proxy_links", [N1])
+        self.flag("preflight_on")
+        self.sub("one", N1 + "\n" + BAD_NODE + "\n")
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 1)
+        self.assertEqual(self.log("dryrun.log"), ["main urltest"])
+        main = self.read_db()["podkop"]["main"]
+        self.assertEqual(main["proxy_config_type"], "url")
+        self.assertEqual(main["urltest_proxy_links"], [N1])
+        self.assertEqual(self.reloads(), 0)
+        self.assertIn("список НЕ изменён", self.status()[1])
+
+    def test_switch_with_disabled_podkop_is_checked_but_not_started(self):
+        self.set_opt("podkop", "main", "proxy_config_type", "url")
+        self.flag("podkop_disabled")
+        self.flag("preflight_on")
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 0)
+        self.assertEqual(self.log("dryrun.log"), ["main urltest"], "режим проверяется и у выключенного")
+        self.assertEqual(self.read_db()["podkop"]["main"]["proxy_config_type"], "urltest")
+        self.assertEqual(self.reloads(), 0)
+        self.assertIn("Podkop выключен", self.status()[1])
+
+    def test_switch_with_stopped_podkop_does_not_start_it(self):
+        self.set_opt("podkop", "main", "proxy_config_type", "url")
+        self.flag("no_singbox")
+        self.set_opt("dhcp", "@dnsmasq[0]", "server", ["192.0.2.53"])   # DNS возвращён провайдеру
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 0)
+        self.assertEqual(self.read_db()["podkop"]["main"]["proxy_config_type"], "urltest")
+        self.assertEqual(self.reloads(), 0)
+        self.assertEqual(self.log("initd.log"), [])
+        self.assertIn("Podkop остановлен — список записан", self.status()[1])
+
+    def test_switch_rollback_with_empty_previous_list(self):
+        """Прежних нод не было: возвращается режим, набор не запоминается как отвергнутый."""
+        self.set_opt("podkop", "main", "proxy_config_type", "url")
+        self.sub("one", BAD_NODE + "\n")
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 1)
+        main = self.read_db()["podkop"]["main"]
+        self.assertEqual(main["proxy_config_type"], "url")
+        self.assertEqual(main.get("urltest_proxy_links", []), [])
+        msg = self.status()[1]
+        self.assertIn("возвращён прежний режим", msg)
+        self.assertNotIn("список (0)", msg)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "etc", "podkop_sub.managed.d", "main.rejected")))
+
+    def test_non_proxy_section_is_never_switched(self):
+        self.set_opt("podkop", "main", "proxy_config_type", "url")
+        self.set_opt("podkop", "main", "connection_type", "vpn")
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 1)
+        self.assertEqual(self.log("curl.log"), [])
+        self.assertEqual(self.read_db()["podkop"]["main"]["proxy_config_type"], "url")
+        self.assertIn("не в режиме прокси", self.status()[1])
+
+    def test_urltest_flag_is_harmless_for_urltest_section(self):
+        self.assertEqual(self.run_svc("sync", "force", "urltest").returncode, 0)
+        self.assertNotIn("переведена", self.status()[1])
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.reloads(), 1)
 
     def test_failed_reload_is_reported(self):
         self.flag("podkop_fail")

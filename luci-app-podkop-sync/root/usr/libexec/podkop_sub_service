@@ -187,10 +187,16 @@ stable_signature() {
 	sed -e 's/#.*$//' -e 's/[?&]sni=[^&]*//' -e 's/[?&]sid=[^&]*//' "$1" | sort -u
 }
 
-# Записать список ссылок из файла в секцию podkop и закоммитить.
+# Записать список ссылок из файла в секцию podkop и закоммитить — одним commit.
 write_links() {
-	# $1 = секция, $2 = файл со ссылками
+	# $1 = секция, $2 = файл со ссылками,
+	# $3 = режим секции (proxy_config_type): пусто — не трогать, «-» — удалить опцию
 	local line werr=0
+	case "$3" in
+		"") ;;
+		-) uci -q delete "podkop.$1.proxy_config_type" ;;
+		*) uci set "podkop.$1.proxy_config_type=$3" || werr=1 ;;
+	esac
 	uci -q delete "podkop.$1.urltest_proxy_links"
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
@@ -232,10 +238,18 @@ links_signature() { sed 's/#.*$//' "$1" | sort -u; }
 # sync
 # ---------------------------------------------------------------------------
 FORCE=0
+SWITCH_URLTEST=0
 cmd_sync() {
 	# «force» передаёт кнопка в LuCI: человек сам просит попробовать ещё раз,
 	# поэтому память об отвергнутом наборе игнорируется. Cron зовёт без него.
-	[ "$1" = "force" ] && FORCE=1
+	# «urltest» — человек в LuCI согласился перевести секцию в режим URLTest.
+	local a
+	for a in "$@"; do
+		case "$a" in
+			force) FORCE=1 ;;
+			urltest) SWITCH_URLTEST=1 ;;
+		esac
+	done
 	if ! acquire_lock; then
 		log warn "sync is already running — skipped"
 		return 2
@@ -261,13 +275,31 @@ do_sync() {
 		log err "target section '$SECTION' does not exist"
 		return 1
 	fi
-	# (1) режим секции: не URLTest — пишем, но предупреждаем (podkop их не читает)
-	local secwarn="" is_urltest=1
-	if [ "$(uci -q get "podkop.$SECTION.proxy_config_type" 2>/dev/null)" != "urltest" ]; then
-		is_urltest=0
-		secwarn="⚠ Секция '$SECTION' не в режиме URLTest — podkop не использует эти ноды. "
-		log warn "section '$SECTION' is not urltest; nodes written but ignored by podkop"
+	# (1) режим секции. Ноды подписки podkop берёт только в режиме URLTest, поэтому
+	# в другом режиме не качаем и не пишем ничего — сразу говорим, что делать.
+	# Переключаем, только если человек согласился в LuCI (urltest), и только секцию
+	# в режиме прокси; переключение пишется одним commit вместе с нодами.
+	local switch=0 oldmode
+	oldmode=$(uci -q get "podkop.$SECTION.proxy_config_type" 2>/dev/null)
+	if [ "$oldmode" != "urltest" ]; then
+		local ctype
+		ctype=$(uci -q get "podkop.$SECTION.connection_type" 2>/dev/null)
+		if [ -n "$ctype" ] && [ "$ctype" != "proxy" ]; then
+			set_status "error" "Секция '$SECTION' не в режиме прокси (тип: $ctype) — ноды подписки ей не нужны. Выберите другую секцию в «Применение» или переключите эту секцию в Podkop. Подписка не скачивалась, podkop не изменён." ""
+			log warn "section '$SECTION' is not a proxy section ($ctype) — nothing done"
+			return 1
+		fi
+		if [ "$SWITCH_URLTEST" != 1 ]; then
+			set_status "error" "Секция '$SECTION' в режиме «${oldmode:-не задан}», а не URLTest — podkop не возьмёт ноды из подписки. Нажмите «Обновить сейчас» и согласитесь переключить секцию (нет вопроса — обновите страницу без кэша) или включите URLTest в настройках Podkop. Подписка не скачивалась, podkop не изменён." ""
+			log warn "section '$SECTION' is not urltest (${oldmode:-unset}) — nothing done"
+			return 1
+		fi
+		switch=1
+		log info "section '$SECTION' will be switched to urltest (${oldmode:-unset})"
 	fi
+	# режим для записи и для отката: переключаем — пишем urltest, откат возвращает прежний
+	local newmode="" backmode=""
+	[ "$switch" = 1 ] && { newmode="urltest"; backmode="${oldmode:--}"; }
 
 	rm -rf "$WORK"
 	mkdir -p "$WORK" || { log err "cannot create $WORK"; return 1; }
@@ -484,9 +516,7 @@ do_sync() {
 		[ "$deadn" -gt 0 ] && summary="$summary · не отвечают: $deadn"
 		[ "$newsni" -gt 0 ] && summary="$summary · приняты новые параметры с сервера: $newsni"
 	fi
-	# статус warn, если секция не в режиме URLTest
 	local slvl="ok"
-	[ -n "$secwarn" ] && slvl="warn"
 
 	# Пустой список в podkop писать нельзя: с ним podkop не стартует вовсе.
 	if [ "$(count_lines "$new")" -eq 0 ]; then
@@ -496,7 +526,8 @@ do_sync() {
 	fi
 
 	# Ничего не изменилось — podkop не трогаем вовсе (ни записи, ни перезапуска).
-	if cmp -s "$cur" "$new"; then
+	# При переключении режима запись и перезапуск нужны в любом случае.
+	if [ "$switch" = 0 ] && cmp -s "$cur" "$new"; then
 		# Реестр всё равно сверяем: нода могла «переехать» из внешних в поле ручных
 		# (список в podkop тот же, а владелец ноды сменился).
 		{ cmp -s "$ourlinks" "$mf" 2>/dev/null && cmp -s "$origins" "$(origins_file "$SECTION")" 2>/dev/null; } \
@@ -506,28 +537,28 @@ do_sync() {
 		# список тот же, что уже стоит и работает, — прежний отказ неактуален
 		rm -f "$MANAGED_DIR/$SECTION.rejected"
 		local upnote=""
-		if podkop_should_run "$is_urltest" && podkop_stopped; then
+		if podkop_should_run && podkop_stopped; then
 			upnote=" Podkop остановлен — не запускался."
 			log info "podkop is stopped — not starting it"
-		elif podkop_should_run "$is_urltest" && ! singbox_running; then
+		elif podkop_should_run && ! singbox_running; then
 			# список не менялся, но sing-box не работает — поднимаем
 			log warn "sing-box is not running — reloading podkop"
 			if podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns; then
 				upnote=" Podkop не работал — перезапущен."
 			else
-				set_status "error" "${secwarn}Список нод не менялся, но podkop не запускается — проверьте: logread -e podkop. $summary" "$total"
+				set_status "error" "Список нод не менялся, но podkop не запускается — проверьте: logread -e podkop. $summary" "$total"
 				return 1
 			fi
-		elif podkop_should_run "$is_urltest" && ! podkop_dns_active; then
+		elif podkop_should_run && ! podkop_dns_active; then
 			# sing-box работает, а DNS роутера идёт мимо него: трафик в VPN не попадает
 			if ensure_dns; then
 				upnote=" DNS роутера не был направлен на Podkop — выполнен полный перезапуск."
 			else
-				set_status "error" "${secwarn}Список нод не менялся, но DNS роутера не направлен на Podkop, и перезапуск не помог — выполните: service podkop restart. $summary" "$total"
+				set_status "error" "Список нод не менялся, но DNS роутера не направлен на Podkop, и перезапуск не помог — выполните: service podkop restart. $summary" "$total"
 				return 1
 			fi
 		fi
-		set_status "$slvl" "${secwarn}Без изменений. $summary.$upnote" "$total"
+		set_status "$slvl" "Без изменений. $summary.$upnote" "$total"
 		log info "sync ok: no changes ($total nodes) in '$SECTION'"
 		return 0
 	fi
@@ -541,15 +572,15 @@ do_sync() {
 		{ podkop_fingerprint; stable_signature "$new"; } > "$WORK/attempt.sig"
 		if cmp -s "$WORK/attempt.sig" "$rejected"; then
 			local rjnote="работает прежний список"
-			if podkop_should_run "$is_urltest" && podkop_stopped; then
+			if podkop_should_run && podkop_stopped; then
 				rjnote="podkop остановлен"
-			elif podkop_should_run "$is_urltest" && ! singbox_running; then
+			elif podkop_should_run && ! singbox_running; then
 				log warn "sing-box is not running — reloading podkop with the current list"
 				podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns \
 					&& rjnote="podkop не работал и перезапущен на прежнем списке" \
 					|| rjnote="podkop НЕ работает и на прежнем списке — проверьте: logread -e podkop"
 			fi
-			set_status "error" "${secwarn}Этот набор нод podkop уже отверг — повторно не применяю, $rjnote. Попробовать ещё раз: кнопка «Обновить сейчас». $summary" ""
+			set_status "error" "Этот набор нод podkop уже отверг — повторно не применяю, $rjnote. Попробовать ещё раз: кнопка «Обновить сейчас». $summary" ""
 			log warn "node set was already rejected by podkop — not applying again"
 			return 1
 		fi
@@ -560,14 +591,16 @@ do_sync() {
 	# останавливая. Если podkop с этим списком не запустится — узнаём это сейчас,
 	# а не после того, как он остановит sing-box и DNS. Нужна, только когда
 	# перезапуск вообще предстоит.
-	if [ "$(links_signature "$cur")" != "$(links_signature "$new")" ] && podkop_should_run "$is_urltest"; then
+	# При переключении режима проверяем всегда, даже у выключенного podkop: иначе новый
+	# режим впервые проверился бы при ручном запуске, где отката нет.
+	if [ "$switch" = 1 ] || { [ "$(links_signature "$cur")" != "$(links_signature "$new")" ] && podkop_should_run; }; then
 		local drc=0
-		sh "$ROOT/usr/libexec/podkop_sub_dryrun" "$SECTION" "$new" "$WORK/dry.json" >/dev/null 2>&1 || drc=$?
+		sh "$ROOT/usr/libexec/podkop_sub_dryrun" "$SECTION" "$new" "$WORK/dry.json" "$newmode" >/dev/null 2>&1 || drc=$?
 		if [ "$drc" = 1 ]; then
 			local dwhy
 			dwhy=$(sed -n 's/^\[fatal\] //p' "$WORK/dry.json.log" 2>/dev/null | head -n 1 | cut -c1-160)
 			[ -n "$dwhy" ] || dwhy=$(sed -e 's/\x1b\[[0-9;]*m//g' "$WORK/dry.json.err" 2>/dev/null | head -n 1 | cut -c1-160)
-			set_status "error" "${secwarn}Podkop не сможет запуститься с этим набором нод — список НЕ изменён, VPN работает как прежде (проверено без перезапуска). Причина: ${dwhy:-не определена}. $summary" ""
+			set_status "error" "Podkop не сможет запуститься с этим набором нод — список НЕ изменён, VPN работает как прежде (проверено без перезапуска). Причина: ${dwhy:-не определена}. $summary" ""
 			log warn "preflight: podkop would not start with the new nodes — nothing applied"
 			return 1
 		elif [ "$drc" != 0 ]; then
@@ -583,7 +616,7 @@ do_sync() {
 	# прежние реестр и источники сохраняем на случай отката
 	[ -f "$mf" ] && cp "$mf" "$WORK/registry.old"
 	[ -f "$(origins_file "$SECTION")" ] && cp "$(origins_file "$SECTION")" "$WORK/origins.old"
-	if ! write_links "$SECTION" "$new"; then
+	if ! write_links "$SECTION" "$new" "$newmode"; then
 		trap 'exit 1' INT TERM
 		set_status "error" "Не удалось сохранить podkop (конфиг не изменён)" ""
 		log err "writing podkop config failed"
@@ -594,12 +627,10 @@ do_sync() {
 	store_registry "$SECTION" "$ourlinks" "$origins" || log err "cannot update registry $mf"
 
 	# --- перезапуск podkop: только если он действительно нужен -------------
-	local rnote="" applied=1
-	if [ "$(links_signature "$cur")" = "$(links_signature "$new")" ]; then
+	local rnote="" applied=1 modeback=0
+	if [ "$switch" = 0 ] && [ "$(links_signature "$cur")" = "$(links_signature "$new")" ]; then
 		rnote=" Изменились только имена или порядок — podkop не перезапускался."
 		log info "only names/order changed — no podkop reload"
-	elif [ "$is_urltest" = 0 ]; then
-		rnote=""
 	elif ! "$ROOT/etc/init.d/podkop" enabled >/dev/null 2>&1; then
 		rnote=" Podkop выключен — не перезапускался."
 		log info "podkop is disabled — no reload"
@@ -630,21 +661,29 @@ do_sync() {
 			why=$(logread 2>/dev/null | sed -n "/$mark/,\$p" | sed -n 's/.*podkop: \[fatal\] //p' | head -n 1 | cut -c1-160)
 			[ -n "$why" ] && why=" Причина: $why"
 			log err "podkop did not come up with the new nodes — rolling back"
-			if [ "$(count_lines "$cur")" -eq 0 ]; then
+			if [ "$(count_lines "$cur")" -eq 0 ] && [ "$switch" = 0 ]; then
 				rnote=" Ноды записаны, но podkop не запустился, а вернуть нечего (прежний список был пуст) — проверьте: logread -e podkop.$why"
-			elif ! write_links "$SECTION" "$cur" && ! write_links "$SECTION" "$cur"; then
+			elif ! write_links "$SECTION" "$cur" "$backmode" && ! write_links "$SECTION" "$cur" "$backmode"; then
 				rnote=" Podkop не принял новые ноды, а вернуть прежний список не удалось (ошибка записи) — проверьте: logread -e podkop.$why"
 				log err "rollback failed: cannot write the previous list"
 			else
 				if [ -f "$WORK/registry.old" ]; then cp "$WORK/registry.old" "$mf"; else rm -f "$mf"; fi
 				if [ -f "$WORK/origins.old" ]; then cp "$WORK/origins.old" "$(origins_file "$SECTION")"; else rm -f "$(origins_file "$SECTION")"; fi
 				total=$(count_lines "$cur")
+				[ "$switch" = 1 ] && modeback=1
 				if podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns; then
+					if [ "$switch" = 1 ] && [ "$total" -eq 0 ]; then
+						# прежних нод не было: не поднялся именно режим URLTest с новыми
+						# нодами — набор не запоминаем, причина могла быть не в нём
+						rnote=" Podkop не запустился в режиме URLTest с новыми нодами — возвращён прежний режим, podkop работает как раньше.$why"
+						log warn "rolled back the section mode (no previous nodes)"
+					else
 					# Прежний список поднялся, новый — нет: значит, дело именно в новых
 					# нодах. Только в этом случае запоминаем набор как отвергнутый.
 					mkdir -p "$MANAGED_DIR" && { podkop_fingerprint; stable_signature "$new"; } > "$rejected"
 					rnote=" Podkop НЕ принял новые ноды — возвращён прежний список ($total), VPN работает на нём.$why"
 					log warn "rolled back to the previous $total nodes"
+					fi
 				else
 					# Не поднялся и на прежнем: причина не в нодах (сеть, сам podkop).
 					# Отказ НЕ запоминаем, чтобы следующий запуск попробовал снова.
@@ -655,13 +694,22 @@ do_sync() {
 		fi
 	fi
 	trap 'exit 1' INT TERM
+	if [ "$switch" = 1 ]; then
+		if [ "$applied" = 1 ]; then
+			rnote=" Секция '$SECTION' переведена в режим URLTest.$rnote"
+		elif [ "$modeback" = 1 ]; then
+			rnote=" Режим секции '$SECTION' возвращён прежний (${oldmode:-не задан}).$rnote"
+		else
+			rnote=" Секция '$SECTION' осталась в режиме URLTest.$rnote"
+		fi
+	fi
 
 	# счётчики для плиток — только если новый список действительно применён
 	if [ "$applied" = 1 ]; then
 		uci -q set podkop_sub.config.last_sub="$count"
 		uci -q set podkop_sub.config.last_manual="$((mcount + kept))"
 	fi
-	set_status "$slvl" "${secwarn}$summary.$rnote" "$total"
+	set_status "$slvl" "$summary.$rnote" "$total"
 	log info "sync done: sub=$count manual=$mcount external=$kept total=$total in '$SECTION' status=$slvl"
 	[ "$slvl" = "error" ] && return 1
 	return 0
@@ -679,9 +727,10 @@ singbox_is_fresh() {
 	[ $((up - start / 100)) -lt 180 ]
 }
 
-# Должен ли podkop сейчас работать: секция в режиме urltest и служба включена.
+# Должен ли podkop сейчас работать: служба включена (секция к этому месту —
+# уже в режиме urltest или переводится в него).
 podkop_should_run() {
-	[ "$1" = 1 ] && "$ROOT/etc/init.d/podkop" enabled >/dev/null 2>&1
+	"$ROOT/etc/init.d/podkop" enabled >/dev/null 2>&1
 }
 
 # Направлен ли DNS роутера на sing-box. `podkop start` настраивает dnsmasq на
@@ -884,7 +933,7 @@ cmd_sections() {
 
 # ---------------------------------------------------------------------------
 case "$1" in
-	sync)        cmd_sync "$2" ;;
+	sync)        shift; cmd_sync "$@" ;;
 	update_cron) cmd_update_cron ;;
 	status)      cmd_status ;;
 	sections)    cmd_sections ;;

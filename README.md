@@ -22,7 +22,7 @@
   все скачивания дают ноде одно и то же имя (в списке на сервере оно одно), оно записывается, даже
   когда прежнее ещё работает. Случайные имена из длинного списка по-прежнему игнорируются.
 - Содержимое подписки проверяется: ноды с IPv6-адресом (podkop их не понимает), заглушки вида `0.0.0.0:1`, ссылки с пробелами и посторонними символами отбрасываются.
-- Защита от параллельного запуска (cron + кнопка).
+- Защита от параллельного запуска (таймер + кнопка).
 - Защита от нод, которые podkop не понимает (он на них не стартует, а с ним пропадает DNS всей сети):
   ноды с неподдерживаемым транспортом (например, xhttp без podkop-engine) отбрасываются до записи;
   перед применением конфиг собирается кодом самого podkop в стороне и проверяется (`podkop_sub_dryrun`,
@@ -42,12 +42,12 @@
 | Путь                                                    | Назначение                                                             |
 | ------------------------------------------------------- | ---------------------------------------------------------------------- |
 | `root/usr/bin/podkop_sync.py`                           | Парсер подписок → `vless://` (stdlib only, без `urllib`).              |
-| `root/usr/libexec/podkop_sub_service`                   | Бэкенд: `sync` / `update_cron` / `status`; curl, fail-safe, uci, cron. |
+| `root/usr/libexec/podkop_sub_service`                   | Бэкенд: `sync` / `update_cron` / `status`; curl, fail-safe, UCI, таймер. |
 | `root/usr/libexec/rpcd/luci.podkop_sub`                 | rpcd-провайдер ubus для фронтенда.                                     |
 | `root/usr/share/rpcd/acl.d/…json`                       | ACL-права LuCI.                                                        |
 | `root/usr/share/luci/menu.d/…json`                      | Пункт меню _Services → Podkop Sync_.                                   |
 | `root/etc/config/podkop_sub`                            | UCI-конфиг плагина.                                                    |
-| `root/etc/init.d/podkop_sub`                            | procd-сервис: reload-триггер, пересобирает cron при изменении конфига. |
+| `root/etc/init.d/podkop_sub`                            | procd-сервис: запускает таймер с выбранным интервалом при загрузке и применении настроек. |
 | `htdocs/luci-static/resources/view/podkop_sync/main.js` | Фронтенд (LuCI JS API).                                                |
 
 ## Установка одной командой
@@ -81,13 +81,12 @@ wget -O - https://raw.githubusercontent.com/kvai/luci-app-podkop-sync/main/insta
 На OpenWrt 25.12 вручную: `apk add --allow-untrusted /tmp/luci-app-podkop-sync.apk`.
 
 Удаление: **System → Software → Installed** → `luci-app-podkop-sync` → **Remove**
-(или `opkg remove luci-app-podkop-sync` / `apk del luci-app-podkop-sync`). prerm-скрипт снимает cron-задачу,
-отключает сервис и чистит реестр управляемых нод.
+(или `opkg remove luci-app-podkop-sync` / `apk del luci-app-podkop-sync`). prerm останавливает таймер, отключает сервис и чистит реестр управляемых нод.
 
 Обновление — той же командой установки, поверх, без `opkg remove`: каждая сборка
 получает растущий номер выпуска (`1.1.0-r<номер сборки>`), и opkg сам видит, что
 она новее. Начиная с версии 1.1.0 `/etc/config/podkop_sub` объявлен conffile и
-при обновлении пакета сохраняется, реестр и cron-задача тоже. **При обновлении с
+при обновлении пакета сохраняется, реестр также сохраняется. **При обновлении с
 1.0.0 настройки сотрутся** (в 1.0.0 этого объявления не было) — перед установкой
 сохраните их: `cp /etc/config/podkop_sub /tmp/` и верните файл после установки.
 
@@ -123,7 +122,7 @@ R=192.168.1.1
 scp -O -r luci-app-podkop-sync/root/* root@$R:/
 scp -O -r luci-app-podkop-sync/htdocs/luci-static root@$R:/www/
 
-# --- на роутере: права, инициализация, сервис cron ---
+# --- на роутере: права, инициализация, сервис procd ---
 ssh -o RemoteCommand=none root@$R '
   chmod +x /usr/bin/podkop_sync.py /usr/libexec/podkop_sub_service /usr/libexec/rpcd/luci.podkop_sub /etc/init.d/podkop_sub
   sh /etc/uci-defaults/luci-app-podkop-sync
@@ -148,12 +147,15 @@ ssh -o RemoteCommand=none root@$R '
 logread -e podkop_sub                      # логи
 ```
 
-Проверка cron-триггера:
+### Расписание
+
+Таймер procd использует местное время роутера. Интервал 6 часов даёт запуски в 00:00, 06:00, 12:00 и 18:00; 12 часов — в 00:00 и 12:00; раз в сутки — в 04:00. После сохранения и применения настроек LuCI сверяет выбранный режим с работающим экземпляром таймера. Проверка вручную:
 
 ```sh
-uci set podkop_sub.config.cron='6'; uci commit podkop_sub; reload_config; sleep 2
-crontab -l | grep podkop_sub          # ждём '0 */6 * * *'
+ubus call luci.podkop_sub cron_status '{}'
 ```
+
+Sync не меняет общий `/etc/crontabs/root` при установке, обновлении настроек и удалении. После обновления со старой версии строка с `# podkop_sub_sync` может остаться: её вызов из crond пропускается. Удалять её для работы таймера не требуется. Для собственных заданий cron, которым нужен явный запуск, используйте `/usr/libexec/podkop_sub_service sync now`.
 
 ## Известное ограничение: подписки с TLS-гейтингом (HAPP)
 

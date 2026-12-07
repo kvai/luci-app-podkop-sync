@@ -1,6 +1,7 @@
 'use strict';
 'require view';
 'require rpc';
+'require poll';
 'require uci';
 'require ui';
 'require dom';
@@ -10,6 +11,7 @@
 /* urltest: человек согласился перевести целевую секцию podkop в режим URLTest */
 var callSync = rpc.declare({ object: 'luci.podkop_sub', method: 'sync', params: [ 'urltest' ] });
 var callStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'status' });
+var callCronStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'cron_status' });
 /* обновление самого плагина из GitHub Release */
 var callCheckUpdate = rpc.declare({ object: 'luci.podkop_sub', method: 'check_update' });
 var callUpdate = rpc.declare({ object: 'luci.podkop_sub', method: 'update' });
@@ -118,6 +120,22 @@ function pksTile(label, val) {
 		E('div', { 'class': 'l' }, [ label ]),
 		E('div', { 'class': 'v' }, [ String(val) ])
 	]);
+}
+
+/* После Save & Apply сравниваем режим UCI с живым экземпляром procd. */
+function renderCronError(initial) {
+	var box = E('div', { 'class': 'alert-message danger', 'role': 'alert' });
+	function show(result) {
+		var ok = result && result.ok;
+		box.style.display = ok === true ? 'none' : '';
+		box.textContent = ok === false ? _('Настроенное расписание Podkop Sync не применено. Проверьте конфигурацию и системный журнал.')
+			: _('Не удалось подтвердить состояние таймера Podkop Sync.');
+	}
+	show(initial);
+	poll.add(function() {
+		return callCronStatus().then(show, function() { show(null); });
+	}, 5);
+	return box;
 }
 
 function renderStatusInner(st) {
@@ -369,12 +387,14 @@ return view.extend({
 			/* podkop может быть не установлен — тогда его конфига нет; страница
 			   всё равно должна открыться и сказать об этом */
 			uci.load('podkop').catch(function() { return null; }),
-			callStatus().catch(function() { return {}; })
+			callStatus().catch(function() { return {}; }),
+			callCronStatus().catch(function() { return {}; })
 		]);
 	},
 
 	render: function(data) {
 		var status = data[2] || {};
+		var cronError = renderCronError(data[3]);
 
 		/* секции podkop (тип 'section') для выпадающего списка */
 		var sections = uci.sections('podkop', 'section').map(function(s) {
@@ -449,7 +469,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.ListValue, 'cron', _('Расписание'),
-			_('Запускает синхронизацию автоматически через cron.'));
+			_('Запускает синхронизацию автоматически по местному времени роутера.'));
 		o.value('0', _('Выключено'));
 		o.value('6', _('Каждые 6 часов'));
 		o.value('12', _('Каждые 12 часов'));
@@ -574,7 +594,7 @@ return view.extend({
 				maps[1]
 			]);
 			/* порядок: заголовок+статус → источники+кнопка → таблица нод → настройки */
-			return E('div', {}, [ extra, srcCard, nodesBox, settings ]);
+			return E('div', {}, [ cronError, extra, srcCard, nodesBox, settings ]);
 		});
 	}
 });

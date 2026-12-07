@@ -2,14 +2,15 @@
 # rpcd-провайдер ubus-объекта luci.podkop_sub для фронтенда LuCI.
 # Тонкая обёртка над /usr/libexec/podkop_sub_service — вся логика там.
 
-SVC="/usr/libexec/podkop_sub_service"
+ROOT="${PODKOP_SUB_ROOT:-}"
+SVC="$ROOT/usr/libexec/podkop_sub_service"
 
 case "$1" in
 	list)
 		# объявляем методы (конфиг читается из UCI). У sync необязательный urltest:
 		# человек согласился перевести целевую секцию podkop в режим URLTest.
 		# check_update/update/update_status — обновление самого плагина из GitHub Release.
-		echo '{ "sync": { "urltest": false }, "status": {}, "update_cron": {}, "check_update": {}, "update": {}, "update_status": {} }'
+		echo '{ "sync": { "urltest": false }, "status": {}, "update_cron": {}, "cron_status": {}, "check_update": {}, "update": {}, "update_status": {} }'
 		;;
 	call)
 		case "$2" in
@@ -39,8 +40,19 @@ case "$1" in
 				"$SVC" status
 				;;
 			update_cron)
-				"$SVC" update_cron >/dev/null 2>&1
-				echo '{ "ok": true }'
+				if "$SVC" update_cron >/dev/null 2>&1; then
+					echo '{ "ok": true }'
+				else
+					echo '{ "ok": false }'
+				fi
+				;;
+			cron_status)
+				"$SVC" schedule_status >/dev/null 2>&1
+				case "$?" in
+					0) echo '{ "ok": true }' ;;
+					1) echo '{ "ok": false }' ;;
+					*) echo '{ "ok": null }' ;;
+				esac
 				;;
 			check_update|update|update_status)
 				"$SVC" "$2"

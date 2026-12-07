@@ -3,7 +3,7 @@
 #
 # Команды:
 #   sync            Скачать подписки, распарсить и записать ноды в podkop (fail-safe).
-#   update_cron     Пересобрать задачу cron по значению podkop_sub.config.cron.
+#   update_cron     Применить расписание procd и проверить активный режим.
 #   status          Вывести JSON со статусом последнего обновления и списком нод.
 #   sections        Вывести JSON-массив секций /etc/config/podkop (для UI).
 #   check_update    Есть ли новая версия плагина в GitHub Release (JSON).
@@ -32,8 +32,6 @@ PARSER="$ROOT/usr/bin/podkop_sync.py"
 # не TMPDIR: это стандартная переменная окружения, её читают дочерние процессы
 WORK="$ROOT/tmp/podkop_sub"
 LOCK="$ROOT/tmp/podkop_sub.lock"
-CRON_FILE="$ROOT/etc/crontabs/root"
-CRON_MARK="# podkop_sub_sync"
 
 log() { logger -t podkop_sub -p "daemon.$1" "$2"; }
 
@@ -243,7 +241,7 @@ FORCE=0
 SWITCH_URLTEST=0
 cmd_sync() {
 	# «force» передаёт кнопка в LuCI: человек сам просит попробовать ещё раз,
-	# поэтому память об отвергнутом наборе игнорируется. Cron зовёт без него.
+	# поэтому память об отвергнутом наборе игнорируется. Таймер зовёт без него.
 	# «urltest» — человек в LuCI согласился перевести секцию в режим URLTest.
 	local a
 	for a in "$@"; do
@@ -819,54 +817,86 @@ wait_singbox() {
 }
 
 # ---------------------------------------------------------------------------
-# update_cron — задача в /etc/crontabs/root по маркеру, без дублирования
-# ---------------------------------------------------------------------------
+# Расписание живёт только в экземпляре procd. Общий root crontab принадлежит
+# нескольким программам, и ни одна проверка снимка не делает его замену безопасной.
+schedule_mode() {
+	local type enabled interval
+	config_load podkop_sub || return 1
+	config_get type config TYPE
+	[ "$type" = podkop_sub ] || return 1
+	config_get enabled config enabled 1
+	config_get interval config cron 24
+	case "$interval" in 0|6|12|24) ;; *) return 1 ;; esac
+	case "$enabled" in
+		1) echo "$interval" ;;
+		0) echo 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+schedule_status() {
+	local mode state running
+	mode=$(schedule_mode) || return 1
+	state=$(ubus call service list '{"name":"podkop_sub"}') || return 2
+	running=$(printf '%s\n' "$state" | jsonfilter -e "@.podkop_sub.instances.timer_${mode}.running") || return 1
+	[ "$running" = true ]
+}
+
 cmd_update_cron() {
-	config_load podkop_sub
-	config_get ENABLED config enabled "1"
-	config_get CRON    config cron    "24"
+	"$ROOT/etc/init.d/podkop_sub" reload || return 1
+	schedule_status
+}
 
-	local schedule=""
-	# при выключенном сервисе задачу снимаем независимо от расписания
-	if [ "$ENABLED" = "1" ]; then
-		case "$CRON" in
-			6)  schedule="0 */6 * * *" ;;
-			12) schedule="0 */12 * * *" ;;
-			24) schedule="0 4 * * *" ;;
-			*)  schedule="" ;;   # 0 / off / прочее — задача удаляется
-		esac
-	fi
+# При обновлении старая cron-строка вызывает «sync» без параметров. На OpenWrt
+# crond запускает её через shell, который может выполнить последнюю команду через exec.
+# Ручной CLI остаётся доступен; для собственной автоматизации есть «sync now».
+is_crond_pid() {
+	local name
+	name=$(cat "$ROOT/proc/$1/comm" 2>/dev/null) || return 1
+	[ "$name" = crond ] && return 0
+	[ "$name" = busybox ] || return 1
+	tr '\000' '\n' < "$ROOT/proc/$1/cmdline" | sed -n '1,2p' | grep -Eq '(^|/)crond$'
+}
 
-	mkdir -p "$(dirname "$CRON_FILE")"
-	[ -f "$CRON_FILE" ] || touch "$CRON_FILE"
-	# Сравниваем только СВОЮ строку, а не файл целиком: podkop при каждом
-	# перезапуске переставляет свои строки, и порядок в файле меняется.
-	local want=""
-	[ -n "$schedule" ] && want="$schedule /usr/libexec/podkop_sub_service sync >/dev/null 2>&1 $CRON_MARK"
-	if [ "$(grep -F "$CRON_MARK" "$CRON_FILE" 2>/dev/null)" = "$want" ]; then
-		return 0                # уже как надо — crontab и cron не трогаем
-	fi
-	# новая версия файла: всё, кроме нашей строки, плюс (если нужно) наша строка
-	local tmp="$CRON_FILE.tmp.$$" rc
-	grep -v "$CRON_MARK" "$CRON_FILE" > "$tmp" 2>/dev/null
-	rc=$?
-	# grep: 0 — строки есть, 1 — чужих строк нет; всё прочее — ошибка чтения/записи.
-	# При ошибке crontab не трогаем, иначе потеряли бы чужие задачи.
-	if [ "$rc" -gt 1 ]; then
-		rm -f "$tmp"
-		log err "cannot rewrite $CRON_FILE — left untouched"
-		return 1
-	fi
-	if [ -n "$want" ]; then
-		echo "$want" >> "$tmp" || { rm -f "$tmp"; log err "cannot write $tmp"; return 1; }
-	fi
-	# cat, а не mv: сохраняем владельца и права существующего файла
-	cat "$tmp" > "$CRON_FILE"
-	rm -f "$tmp"
-	[ -n "$schedule" ] && log info "cron set: $schedule" || log info "cron disabled"
+from_crond() {
+	local pid=$PPID
+	is_crond_pid "$pid" && return 0
+	[ -r "$ROOT/proc/$pid/cmdline" ] || return 1
+	# Shell мог получить команду с маркером или без комментария. Проверяем
+	# её целиком, чтобы не затронуть чужой shell-сценарий, запущенный из cron.
+	tr '\000' '\n' < "$ROOT/proc/$pid/cmdline" |
+		grep -Eq '^/usr/libexec/podkop_sub_service sync >/dev/null 2>&1([[:space:]]+# podkop_sub_sync)?[[:space:]]*$' || return 1
+	pid=$(awk '/^PPid:/{print $2}' "$ROOT/proc/$pid/status")
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	is_crond_pid "$pid"
+}
 
-	"$ROOT/etc/init.d/cron" enable  >/dev/null 2>&1
-	"$ROOT/etc/init.d/cron" restart >/dev/null 2>&1
+run_timer() {
+	local mode=$1 last slot hour sec
+	case "$mode" in
+		0) exec sleep 2147483647 ;;
+		6|12|24) ;;
+		*) return 1 ;;
+	esac
+	# Как при старте crond, начинаем со следующей минуты. Отдельно проверяем
+	# UCI перед запуском: старый экземпляр при смене режима не должен запустить sync.
+	last=$(date '+%Y%j%H%M') || return 1
+	while :; do
+		set -- $(date '+%Y%j%H%M %H:%M %S')
+		[ "$#" = 3 ] || return 1
+		slot=$1; hour=$2; sec=$3
+		if [ "$slot" != "$last" ]; then
+			last=$slot
+			case "$mode/$hour" in
+				6/00:00|6/06:00|6/12:00|6/18:00|12/00:00|12/12:00|24/04:00)
+					if [ "$("$ROOT/usr/libexec/podkop_sub_service" schedule_mode)" = "$mode" ]; then
+						"$ROOT/usr/libexec/podkop_sub_service" sync scheduled
+					fi
+					continue ;;
+			esac
+		fi
+		sleep "$((60 - ${sec#0}))" || return 1
+	done
 }
 
 # ---------------------------------------------------------------------------
@@ -1142,7 +1172,10 @@ cmd_sections() {
 
 # ---------------------------------------------------------------------------
 case "$1" in
-	sync)        shift; cmd_sync "$@" ;;
+	sync)        shift; if [ "$#" = 0 ] && from_crond; then exit 0; fi; cmd_sync "$@" ;;
+	schedule_mode) schedule_mode ;;
+	schedule_status) schedule_status ;;
+	timer) run_timer "$2" ;;
 	update_cron) cmd_update_cron ;;
 	status)      cmd_status ;;
 	sections)    cmd_sections ;;

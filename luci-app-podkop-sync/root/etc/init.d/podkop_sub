@@ -1,21 +1,15 @@
 #!/bin/sh /etc/rc.common
-# Служебный init-скрипт: держит cron-задачу синхронизации в соответствии
-# с конфигом podkop_sub. Демона не запускает — только реагирует на изменения
-# конфига (procd reload trigger) и на загрузку системы.
-
+# Один таймер procd; его имя отражает реально применённый режим.
 USE_PROCD=1
 START=95
 
-# Пусто: строка cron persistent (лежит в /etc/crontabs/root, переживает
-# ребут), поэтому boot-реконсиляция не нужна. Главное — не вызывать здесь
-# вложенные init.d (cron restart), иначе ломается регистрация procd-триггеров.
 start_service() {
-	return 0
-}
-
-reload_service() {
-	# срабатывает после `uci commit podkop_sub` + apply (в т.ч. из LuCI)
-	/usr/libexec/podkop_sub_service update_cron
+	local svc="${PODKOP_SUB_ROOT:-}/usr/libexec/podkop_sub_service" mode
+	mode=$("$svc" schedule_mode) || { logger -t podkop_sub "Не удалось прочитать расписание UCI"; return 1; }
+	procd_open_instance "timer_$mode"
+	procd_set_param command "$svc" timer "$mode"
+	procd_set_param respawn
+	procd_close_instance
 }
 
 service_triggers() {

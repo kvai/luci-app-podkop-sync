@@ -3,7 +3,7 @@
 		"description": "Grant access to Podkop Sync",
 		"read": {
 			"ubus": {
-				"luci.podkop_sub": [ "status", "check_update", "update_status" ]
+				"luci.podkop_sub": [ "status", "cron_status", "check_update", "update_status" ]
 			},
 			"uci": [ "podkop_sub", "podkop" ]
 		},

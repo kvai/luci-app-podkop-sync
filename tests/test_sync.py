@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.join(HERE, "..", "luci-app-podkop-sync", "root")
@@ -79,7 +80,11 @@ FUNCTIONS_SH = r'''# заглушка /lib/functions.sh поверх подде�
 config_load() { __PKG="$1"; }
 config_get() {
 	local __v
-	__v="$(uci -q get "$__PKG.$2.$3" 2>/dev/null)" || __v=""
+	if [ "$3" = TYPE ]; then
+		__v="$(uci -q get "$__PKG.$2" 2>/dev/null)" || __v=""
+	else
+		__v="$(uci -q get "$__PKG.$2.$3" 2>/dev/null)" || __v=""
+	fi
 	[ -n "$__v" ] || __v="$4"
 	eval "$1=\"\$__v\""
 }
@@ -118,10 +123,10 @@ JSONFILTER = r'''#!/usr/bin/env python3
 import json, sys
 a = sys.argv[1:]
 try:
-    v = json.load(open(a[a.index("-i") + 1], encoding="utf-8"))
+    v = json.load(open(a[a.index("-i") + 1], encoding="utf-8") if "-i" in a else sys.stdin)
     for k in a[a.index("-e") + 1].lstrip("@.").split("."):
         v = v[k]
-    print(v)
+    print(json.dumps(v) if isinstance(v, bool) else v)
 except (OSError, ValueError, KeyError, TypeError):
     sys.exit(1)
 '''
@@ -1475,7 +1480,7 @@ class PackageScriptTests(SyncEnv):
         self.assertIn("rm -rf /etc/podkop_sub.managed.d", body)
         guard = body.index("PKG_UPGRADE")
         self.assertLess(guard, body.index("rm -rf"), "проверка обновления должна стоять до любых действий")
-        self.assertLess(guard, body.index("sed -i"))
+        self.assertLess(guard, body.index("/etc/init.d/podkop_sub stop"))
         script = os.path.join(self.root, "prerm-pkg")
         self._script(script, body)
         b = os.path.join(self.stub, "bin")
@@ -1500,54 +1505,149 @@ class PackageScriptTests(SyncEnv):
 
 
 class CronTests(SyncEnv):
-    CRON = "etc/crontabs/root"
-    FOREIGN = ["13 9 * * * /usr/bin/podkop list_update",
-               "*/5 * * * * /usr/bin/python3 /usr/share/vpnprobe/vpnprobe.py run >/dev/null 2>&1 # vpnprobe"]
+    def setUp(self):
+        super().setUp()
+        self.tab = Path(self.root, "etc/crontabs/root")
+        self.before = (b"13 9 * * * /example/first\n"
+                       b"0 4 * * * /usr/libexec/podkop_sub_service sync >/dev/null 2>&1 # podkop_sub_sync\n"
+                       b"7 3 * * * /example/audit # podkop_sub_sync")
+        self.tab.write_bytes(self.before)
+        self.svc = Path(self.root, "usr/libexec/podkop_sub_service")
+        self.svc.symlink_to(os.path.abspath(SERVICE))
+        self.init = Path(self.root, "etc/init.d/podkop_sub")
+        self.init_src = Path(PKG, "etc/init.d/podkop_sub")
+        # Исполняем настоящий start_service, перехватываем только API procd.
+        self._script(self.init, """#!/bin/sh
+procd_open_instance() { echo "$1" > "$STUB/instance"; }
+procd_set_param() { echo "$*" >> "$STUB/params"; }
+procd_close_instance() { :; }
+. "$INIT_SRC"
+start_service
+""")
+        self.env["INIT_SRC"] = str(self.init_src)
+        self._script(Path(self.stub, "bin/ubus"), """#!/bin/sh
+[ "$1 $2 $3" = 'call service list' ] || exit 1
+[ ! -f "$STUB/bus_down" ] || exit 1
+name=$(cat "$STUB/instance") || exit 1
+printf '{"podkop_sub":{"instances":{"%s":{"running":true}}}}' "$name"
+""")
+        self.rpc = Path(PKG, "usr/libexec/rpcd/luci.podkop_sub")
 
-    def cron(self):
-        with open(os.path.join(self.root, self.CRON)) as f:
-            return f.read().splitlines()
+    def call(self, method):
+        p = subprocess.run(["sh", self.rpc, "call", method], env=self.env, check=True, capture_output=True)
+        return json.loads(p.stdout)["ok"]
 
-    def write_cron(self, lines):
-        with open(os.path.join(self.root, self.CRON), "w") as f:
-            f.write("".join(l + "\n" for l in lines))
-
-    def test_foreign_lines_survive_and_cron_restarts_only_on_change(self):
-        self.write_cron(self.FOREIGN)
-        self.assertEqual(self.run_svc("update_cron").returncode, 0)
-        ours = "0 4 * * * /usr/libexec/podkop_sub_service sync >/dev/null 2>&1 # podkop_sub_sync"
-        self.assertEqual(self.cron(), self.FOREIGN + [ours])
-        self.assertEqual(self.log("cron.log").count("restart"), 1)
-        self.run_svc("update_cron")
-        self.run_svc("update_cron")
-        self.assertEqual(self.cron(), self.FOREIGN + [ours])
-        self.assertEqual(self.log("cron.log").count("restart"), 1, "без изменений cron не перезапускается")
-        # podkop при перезапуске переставляет строки: порядок другой, наша строка та же
-        self.write_cron([ours] + self.FOREIGN[::-1])
-        self.run_svc("update_cron")
-        self.assertEqual(self.cron(), [ours] + self.FOREIGN[::-1])
-        self.assertEqual(self.log("cron.log").count("restart"), 1, "перестановка чужих строк — не изменение")
-        self.set_opt("podkop_sub", "config", "cron", "6")
-        self.run_svc("update_cron")
-        self.assertEqual(self.cron()[-1].split(" /usr")[0], "0 */6 * * *")
-        self.assertEqual(len(self.cron()), 3)
+    def test_schedule_modes_default_disable_and_change(self):
+        db = self.read_db()
+        del db["podkop_sub"]["config"]["cron"]
+        self.write_db(db)
+        for setting, expected in ((None, "24"), ("6", "6"), ("12", "12"), ("0", "0")):
+            if setting is not None:
+                self.set_opt("podkop_sub", "config", "cron", setting)
+            self.assertTrue(self.call("update_cron"))
+            self.assertTrue(self.call("cron_status"))
+            self.assertEqual(self.log("instance"), ["timer_" + expected])
+            self.assertIn("command %s timer %s" % (self.svc, expected), self.log("params"))
+        self.set_opt("podkop_sub", "config", "cron", "24")
         self.set_opt("podkop_sub", "config", "enabled", "0")
-        self.run_svc("update_cron")
-        self.assertEqual(sorted(self.cron()), sorted(self.FOREIGN))
+        self.assertTrue(self.call("update_cron"))
+        self.assertEqual(self.log("instance"), ["timer_0"])
+        self.assertEqual(self.tab.read_bytes(), self.before)
+        self.assertFalse(self.log("cron.log"))
 
-    def test_only_our_line_then_disable_leaves_empty_file(self):
-        self.run_svc("update_cron")
-        self.assertEqual(len(self.cron()), 1)
-        self.set_opt("podkop_sub", "config", "cron", "0")
-        self.assertEqual(self.run_svc("update_cron").returncode, 0)
-        self.assertEqual(self.cron(), [])
+    def test_foreign_edit_during_apply_survives_byte_for_byte(self):
+        inode = self.tab.stat().st_ino
+        p = self.init.read_text().replace("start_service\n", 'printf "\\n7 3 * * * /example/late" >> "$PODKOP_SUB_ROOT/etc/crontabs/root"\nstart_service\n')
+        self._script(self.init, p)
+        self.assertTrue(self.call("update_cron"))
+        self.assertEqual(self.tab.stat().st_ino, inode)
+        self.assertEqual(self.tab.read_bytes(), self.before + b"\n7 3 * * * /example/late")
 
-    def test_missing_cron_option_defaults_to_daily(self):
-        d = self.read_db()
-        del d["podkop_sub"]["config"]["cron"]
-        self.write_db(d)
-        self.run_svc("update_cron")
-        self.assertTrue(self.cron()[0].startswith("0 4 * * *"))
+    def test_failed_apply_and_unavailable_status_with_full_tmp(self):
+        self.assertTrue(self.call("update_cron"))
+        self.set_opt("podkop_sub", "config", "cron", "6")
+        self._script(self.init, "#!/bin/sh\nexit 1\n")
+        tmp = Path(self.root, "tmp")
+        shutil.rmtree(tmp)
+        tmp.write_text("no state files can be created")
+        self.assertFalse(self.call("update_cron"))
+        self.assertFalse(self.call("cron_status"))  # прежний режим не подтверждает новый
+        self.flag("bus_down")
+        self.assertIsNone(self.call("cron_status"))
+        self.assertEqual(self.tab.read_bytes(), self.before)
+
+    def test_absent_invalid_and_unreadable_config_fail_closed(self):
+        for config in ({}, {".type": "wrong"}, {".type": "podkop_sub", "cron": "broken"}):
+            self.write_db({"podkop_sub": {"config": config} if config else {}})
+            self.assertFalse(self.call("update_cron"))
+            self.assertFalse(self.call("cron_status"))
+        self._script(Path(self.stub, "bin/uci"), "#!/bin/sh\nexit 1\n")
+        self.assertFalse(self.call("update_cron"))
+        self.assertFalse(self.call("cron_status"))
+        self.assertFalse(self.log("instance"))
+        self.assertEqual(self.tab.read_bytes(), self.before)
+
+    def test_old_cron_call_is_inert_even_after_mode_change(self):
+        # sh -c из старой строки и его родитель crond (Linux /proc).
+        parent = Path(self.root, "proc", str(os.getpid()))
+        parent.mkdir(parents=True)
+        (parent / "comm").write_text("sh\n")
+        (parent / "cmdline").write_bytes(b"sh\x00-c\x00/usr/libexec/podkop_sub_service sync >/dev/null 2>&1 # podkop_sub_sync\x00")
+        (parent / "status").write_text("PPid:\t4\n")
+        daemon = Path(self.root, "proc/4")
+        daemon.mkdir()
+        (daemon / "comm").write_text("crond\n")
+        (daemon / "status").write_text("PPid:\t1\n")
+        self.assertEqual(self.run_svc("sync").returncode, 0)
+        self.assertFalse(self.log("podkop.log"))
+        (parent / "cmdline").write_bytes(b"sh\x00-c\x00/usr/libexec/podkop_sub_service sync >/dev/null 2>&1\x00")
+        self.assertEqual(self.run_svc("sync").returncode, 0)
+        self.assertFalse(self.log("podkop.log"))
+        # Старый crond также может быть прямым родителем после exec в ash.
+        (parent / "comm").write_text("crond\n")
+        self.assertEqual(self.run_svc("sync").returncode, 0)
+        self.assertFalse(self.log("podkop.log"))
+        self.assertEqual(self.run_svc("sync", "now").returncode, 0)
+        self.assertTrue(self.log("podkop.log"))
+
+    def test_wall_clock_slots_and_stale_timer(self):
+        # Идём по контрольным минутам без ожидания. Повтор одного момента
+        # проверяет, что таймер не дублирует запуск после возврата из sync.
+        self.svc.unlink()
+        self._script(self.svc, """#!/bin/sh
+case "$1" in
+    schedule_mode) cat "$STUB/mode" ;;
+    sync) echo "$2" >> "$STUB/fired" ;;
+esac
+""")
+        self._script(Path(self.stub, "bin/date"), """#!/bin/sh
+case "$1" in
+  '+%Y%j%H%M') echo 20260012359 ;;
+  *) [ -s "$STUB/clock" ] || exit 1
+     head -1 "$STUB/clock"
+     sed '1d' "$STUB/clock" > "$STUB/next" && mv "$STUB/next" "$STUB/clock" ;;
+esac
+""")
+        for mode, active, expected in (("6", "6", 4), ("12", "12", 2), ("24", "24", 1),
+                                       ("6", "0", 0), ("24", "error", 0)):
+            with self.subTest(mode=mode, active=active):
+                Path(self.stub, "mode").write_text(active)
+                Path(self.stub, "fired").write_text("")
+                hours = ("00:00", "00:00", "04:00", "04:08", "06:00", "12:00", "18:00")
+                Path(self.stub, "clock").write_text("".join(
+                    "2026002%s %s 08\n" % (h.replace(":", ""), h) for h in hours))
+                self.assertEqual(self.run_svc("timer", mode).returncode, 1, "конец подставных часов")
+                self.assertEqual(self.log("fired"), ["scheduled"] * expected)
+
+    def test_remove_stops_private_timer_and_preserves_every_cron_line(self):
+        # Подменяем абсолютные пути в настоящем prerm для запуска на Mac.
+        body = PackageScriptTests._prerm(self).replace("/etc/", self.root + "/etc/")
+        self._script(self.init, '#!/bin/sh\necho "$1" >> "$STUB/remove.log"\n')
+        p = subprocess.run(["sh", "-c", body], env=self.env)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.log("remove.log"), ["stop", "disable"])
+        self.assertEqual(self.tab.read_bytes(), self.before)
+        self.assertFalse(self.log("cron.log"))
 
 
 class UpdateTests(SyncEnv):

@@ -28,6 +28,7 @@ else
 	ssh -o RemoteCommand=none root@"$R" '
 		chmod +x /usr/bin/podkop_sync.py /usr/libexec/podkop_sub_service \
 			/usr/libexec/rpcd/luci.podkop_sub /etc/init.d/podkop_sub 2>/dev/null
+		/etc/init.d/podkop_sub enable && /etc/init.d/podkop_sub start || exit 1
 		/etc/init.d/rpcd restart
 	'
 fi

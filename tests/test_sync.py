@@ -705,6 +705,17 @@ class SyncTests(SyncEnv):
         self.assertEqual(self.sync(), 0)
         self.assertEqual(self.links(), [N1])
 
+    def test_status_hides_shared_vless_hy2_credentials(self):
+        links = ["vless://shared@n.example.net:443?pbk=keydata&security=reality&type=grpc&sid=secret#A",
+                 "hy2://shared@h.example.net:443?alpn=h3&sni=s.example.net#B"]
+        self.set_opt("podkop", "main", "urltest_proxy_links", links)
+        out = self.run_svc("status").stdout
+        self.assertNotIn("shared", out)
+        self.assertEqual(json.loads(out)["nodes"], [
+            "vless://hidden@n.example.net:443?security=reality&type=grpc#A",
+            "hy2://hidden@h.example.net:443#B"])
+        self.assertEqual(self.links(), links)
+
     def test_status_json_is_valid(self):
         d = self.read_db()
         d["podkop"]["main"]["urltest_proxy_links"] = [
@@ -716,7 +727,7 @@ class SyncTests(SyncEnv):
         st = json.loads(out)
         self.assertEqual(st["count"], 2)
         self.assertEqual(st["last_update"], 0)
-        self.assertEqual(st["nodes"][0], 'vless://e@e.example.net:443?type=tcp#quo"te\\back')
+        self.assertEqual(st["nodes"][0], 'vless://hidden@e.example.net:443?type=tcp#quo"te\\back')
         self.assertEqual(st["message"], 'he said "hi"')
 
 
@@ -757,6 +768,11 @@ class StickyTests(SyncEnv):
             self.assertEqual(self.links(), first, "повторное скачивание с другими SNI ничего не меняет")
         self.assertEqual(self.reloads(), 1)
         self.assertIn("Без изменений", self.status()[1])
+
+        stats = json.loads(json.loads(self.run_svc("status").stdout)["stats"])
+        self.assertEqual(stats["pinned"], 2)
+        self.assertEqual(stats["protocols"]["vless"]["duplicates"], 1)
+        self.assertIn("сохранены у работающих: 2", self.status()[1])
 
     def test_broken_node_gets_fresh_values(self):
         """На сервере убрали имя — нода встала: ей берём свежие SNI/short id, рабочую не трогаем."""
@@ -1413,6 +1429,117 @@ class OriginsTests(SyncEnv):
         self.assertEqual(self.origins(), [("1", N1), ("1", N2)], "в файле те же ссылки, что записаны в podkop")
 
 
+class Hy2Tests(SyncEnv):
+    HY = "hy2://private%40test@h.example.net:443?alpn=h3&sni=s.example.net#Hello"
+
+    def setUp(self):
+        super().setUp()
+        self.set_opt("podkop_sub", "config", "hy2", "1")
+        self.sub("one", N1 + "\n" + self.HY)
+        self._script(os.path.join(self.root, "usr", "libexec", "podkop_sub_dryrun"), """#!/bin/sh
+exec python3 - "$@" <<'PY'
+import json, os, sys
+from urllib.parse import urlsplit, unquote
+section, links, path, mode = sys.argv[1:]
+def flag(name):
+    return os.path.exists(os.path.join(os.environ['STUB'], name))
+if flag('old'):
+    sys.exit(3)
+out = []
+for i, line in enumerate(open(links), 1):
+    u = urlsplit(line.strip())
+    if u.scheme != 'hy2':
+        continue
+    password = unquote(u.username)
+    if flag('reject') and password != 'test':
+        open(path + '.log', 'w').write('[fatal] ' + password)
+        sys.exit(1)
+    out.append(dict(type='hysteria2', tag='%s-%d-out' % (section, i), server=u.hostname,
+                    server_port=u.port, password=u.username if flag('broken') else password,
+                    tls=dict(enabled=True, server_name='s.example.net', alpn=['h3'])))
+json.dump(dict(outbounds=out), open(path, 'w'))
+PY
+""")
+
+    def test_protocol_selection_and_report(self):
+        self.set_opt("podkop_sub", "config", "url", ["https://sub.example.net/one", "https://sub.example.net/two"])
+        self.set_opt("podkop_sub", "config", "vless", "0")
+        self.set_opt("podkop_sub", "config", "manual_nodes", N2)
+        self.sub("one", N1)
+        self.sub("two", self.HY + "\nss://unsupported")
+        self.assertEqual(self.sync(), 0, self.status())
+        self.assertEqual(OriginsTests.origins(self), [('0', N2), ('2', self.HY)])
+        raw = json.loads(self.run_svc("status").stdout)["stats"]
+        stats = json.loads(raw)
+        self.assertEqual(stats["profiles"], 3)
+        self.assertEqual(stats["protocols"]["vless"]["disabled"], 1)
+        self.assertEqual(stats["protocols"]["ss"]["unsupported"], 1)
+        self.assertEqual(stats["protocols"]["hy2"]["selected"], 1)
+        self.assertNotIn("private", raw)
+        self.set_opt("podkop_sub", "config", "hy2", "0")
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.links(), [N2, self.HY])
+        self.assertFalse(json.loads(self.run_svc("status").stdout)["stats"])
+        self.set_opt("podkop_sub", "config", "hy2", "1")
+        self.sub("two", N1)
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.links(), [N2, self.HY])
+        self.assertEqual(self.reloads(), 1)
+
+    def test_mixed_repeat_and_failure(self):
+        self.assertEqual(self.sync(), 0, self.status())
+        self.assertEqual(self.links(), [N1, self.HY])
+        self.assertEqual(OriginsTests.origins(self), [('1', N1), ('1', self.HY)])
+        self.sub("one", self.HY + "\n" + N1)
+        commits = self.podkop_commits()
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.podkop_commits(), commits)
+        os.remove(os.path.join(self.stub, "subs", "one"))
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.links(), [N1, self.HY])
+        status = self.run_svc("status").stdout
+        self.assertNotIn("private", status)
+        self.assertEqual(json.loads(status)["nodes"][1], "hy2://hidden@h.example.net:443#Hello")
+        self.assertEqual(self.reloads(), 1)
+
+    def test_default_and_old(self):
+        self.set_opt("podkop_sub", "config", "hy2", "0")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.links(), [N1])
+        self.set_opt("podkop_sub", "config", "hy2", "1")
+        self.flag("old")
+        with open(os.path.join(self.stub, "features"), "w") as f:
+            f.write('["tools.decode-link","with_quic"]')
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.links(), [N1])
+        self.assertIn("пропущена", self.status()[1])
+        self.sub("one", self.HY)
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.links(), [N1])
+
+    def test_bad_preflight_keeps_config(self):
+        before = self.links()
+        for flag in ("reject", "broken"):
+            self.flag(flag)
+            result = self.run_svc("sync")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(self.links(), before)
+            self.assertNotIn("private", result.stderr + result.stdout + self.status()[1] + str(self.log("syslog")))
+            self.flag(flag, False)
+        self.assertEqual(self.reloads(), 0)
+
+    def test_stopped_manual_and_multiple_sources(self):
+        self.flag("no_singbox")
+        self.set_opt("dhcp", "@dnsmasq[0]", "server", ["192.0.2.53"])
+        self.set_opt("podkop_sub", "config", "manual_nodes", self.HY.replace("hy2:", "hysteria2:"))
+        self.set_opt("podkop_sub", "config", "url", ["https://sub.example.net/one", "https://sub.example.net/two"])
+        self.sub("two", N2)
+        self.assertEqual(self.sync(), 0, self.status())
+        self.assertEqual(OriginsTests.origins(self), [('0', self.HY), ('1', N1), ('2', N2)])
+        self.assertEqual(self.reloads(), 0)
+        self.assertEqual(self.log("initd.log"), [])
+
+
 class PreflightTests(SyncEnv):
     """Проверка до применения: podkop не должен падать вовсе, если отказ можно предвидеть."""
     BAD = ProtectionTests.BAD
@@ -1682,10 +1809,11 @@ class UpdateTests(SyncEnv):
             f.write("version=%s\nsha256=%s\n" % (version, sha or hashlib.sha256(body).hexdigest()))
 
     def set_release(self, rel):
-        """Подменить номер сборки в копии скрипта (как это делает CI)."""
+        """Исходная версия в сценариях обновления не зависит от версии в рабочем дереве."""
         import re
         with open(SERVICE, encoding="utf-8") as f:
             src = f.read()
+        src = re.sub(r'^VERSION=.*$', 'VERSION="1.2.2"', src, count=1, flags=re.M)
         svc = os.path.join(self.root, "svc_copy")
         with open(svc, "w", encoding="utf-8") as f:
             f.write(re.sub(r'^RELEASE=.*$', 'RELEASE="%s"' % rel, src, count=1, flags=re.M))
@@ -1707,6 +1835,12 @@ class UpdateTests(SyncEnv):
                 return st
             time.sleep(0.05)
         self.fail("установка не закончилась")
+
+    def test_upgrade_from_previous_minor_release(self):
+        self.publish("1.3.0-r1")
+        result = self.check("28")
+        self.assertEqual((result["current"], result["latest"], result["available"]),
+                         ("1.2.2-r28", "1.3.0-r1", True))
 
     def test_newer_release_is_offered(self):
         r = self.check("25")

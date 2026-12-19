@@ -4,7 +4,9 @@
 
 import base64
 import importlib.util
+import json
 import os
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -371,6 +373,68 @@ check("3x-ui json: garbage in settings does not crash",
       ps.nodes_from_json({"remarks": "x", "outbounds": [{"protocol": "vless", "settings": {"vnext": ["oops"]}},
                                                          {"protocol": "vless", "settings": None},
                                                          {"protocol": "vless", "settings": {"address": "", "id": "x"}}]}) == [])
+
+# Mixed JSON, with overlapping VLESS and Hysteria endpoints.
+def hysteria(i):
+    return {"protocol": "hysteria", "settings": {"version": 2, "address": "n%d.example.net" % i, "port": 443},
+            "streamSettings": {"security": "tls", "tlsSettings": {"serverName": "s.example.net", "alpn": ["h3"]},
+                               "hysteriaSettings": {"version": 2, "auth": "a@b:+ %/#?&"}}}
+
+mixed = [{"remarks": "V%d" % i, "outbounds": [{"protocol": "vless", "settings": {
+    "address": "n%d.example.net" % i, "port": 443, "id": "test"}}]} for i in range(29)]
+mixed += [{"remarks": "H", "outbounds": [hysteria(i)]} for i in range(4)]
+mixed.append(mixed[-1])
+for flags, count in [([], 29), (["--hy2"], 33), (["--hy2", "--all"], 34)]:
+    result = subprocess.run([sys.executable, MOD, "--transports", "tcp"] + flags,
+                            input=json.dumps(mixed), text=True, capture_output=True)
+    check("mixed %s" % flags, result.returncode == 0 and len(result.stdout.splitlines()) == count
+          and "a@b" not in result.stderr)
+nodes = ps.parse_input(json.dumps(mixed))
+links = ps.render_links(nodes)
+check("escaped password", links[-1].startswith("hy2://a%40b%3A%2B%20%25%2F%23%3F%26@"))
+check("round trip", ps.render_links(ps.parse_input("\n".join(links))) == links)
+nodes.reverse()
+ps.keep_current_order(nodes, links)
+check("stable order", ps.render_links(nodes) == links)
+hy = ps.node_from_uri(links[-1])
+dead_hy = []
+check("HY2 never pinned or stored as a dead Reality key",
+      ps.apply_sticky([hy], [links[-1]], {"main-1-out": False}, "main", dead_out=dead_hy) == 0
+      and not dead_hy and ps.key_of_link(links[-1]) is None)
+check("HY2 rejects unsupported options", not ps.node_from_uri(links[-1].replace("?", "?obfs=salamander&")))
+check("HY2 identity includes SNI and password", len(ps.render_links([
+    hy, dict(hy, password="other"), dict(hy, params={"sni": "other.example.net", "alpn": "h3"})])) == 3)
+for field in ("settings", "hysteriaSettings"):
+    ob = hysteria(0)
+    (ob if field == "settings" else ob["streamSettings"])[field]["version"] = 1
+    check("reject v1 " + field, not ps.node_from_outbound(ob, "H"))
+
+# Только счётчики выходов. Балансировщики не имитируем, служебные выходы не считаем.
+v = mixed[0]["outbounds"][0]
+v2 = mixed[1]["outbounds"][0]
+group = {"remarks": "pool", "outbounds": [dict(v, tag="decoy"), v2, {"protocol": "freedom"},
+                                         {"protocol": "blackhole"}, {"protocol": "dns"}]}
+data = [mixed[0], group, mixed[-1], {"remarks": "skip", "outbounds": [
+    {"protocol": "shadowsocks"}, {"protocol": "unknown-private"}, {"protocol": "vless"}]}]
+stats = ps.ImportStats()
+chosen = ps.render_links(ps.parse_input(json.dumps(data), stats=stats), stats=stats)
+report = stats.report()
+check("profile, group and dedup counts", report["profiles"] == 4 and report["groups"] == 2
+      and report["protocols"]["vless"] == {"received": 4, "duplicates": 1, "invalid": 1, "selected": 2}
+      and len(chosen) == 3)
+check("unsupported and secret-free report", report["protocols"]["ss"]["unsupported"] == 1
+      and report["protocols"]["other"]["unsupported"] == 1
+      and not any(word in json.dumps(report) for word in ("unknown-private", "example.net", "a@b", "pool")))
+stats = ps.ImportStats()
+plain = base64.b64encode(("\n".join(chosen) + "\nss://sample").encode()).decode()
+only = ps.render_links(ps.parse_input(plain, vless=False, stats=stats), stats=stats)
+check("base64 counts and selection", stats.profiles == 4 and stats.groups == 0
+      and stats.protocols["vless"]["disabled"] == 2 and stats.protocols["ss"]["unsupported"] == 1
+      and len(only) == 1 and only[0].startswith("hy2://"))
+stats = ps.ImportStats()
+all_links = ps.render_links(ps.parse_input(json.dumps(data), hy2=False, stats=stats), deduplicate=False, stats=stats)
+check("all keeps duplicates and accounts for disabled protocol", len(all_links) == 3
+      and stats.protocols["hy2"]["disabled"] == 1 and not stats.protocols["vless"].get("duplicates"))
 
 print("FAILURES:", failures)
 sys.exit(1 if failures else 0)

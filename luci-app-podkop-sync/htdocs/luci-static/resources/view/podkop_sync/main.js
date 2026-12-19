@@ -21,11 +21,11 @@ var callUpdateStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'update_
    Строка третьим аргументом уходит в innerHTML, и имя/хост ноды из чужой
    подписки исполнились бы как HTML в сессии администратора (XSS). */
 
-/* Разбор vless:// ссылки для таблицы (имя/протокол/сеть/хост/порт).
+/* Разбор ссылки для таблицы (имя/протокол/сеть/хост/порт).
    Полностью percent-encoded фрагмент декодируется здесь. */
-function parseVless(link) {
+function parseNode(link) {
 	/* хост не содержит «:» — иначе «:цифры» в имени ноды принимались бы за порт */
-	var m = /^vless:\/\/([^@]+)@([^:\/?#]+):(\d+)\/?(?:\?([^#]*))?(?:#(.*))?$/i.exec(link);
+	var m = /^(?:vless|hy2|hysteria2):\/\/([^@]+)@([^:\/?#]+):(\d+)\/?(?:\?([^#]*))?(?:#(.*))?$/i.exec(link);
 	if (!m)
 		return null;
 
@@ -41,6 +41,9 @@ function parseVless(link) {
 
 	var name = m[5] || '';
 	try { name = decodeURIComponent(name); } catch (e) {}
+
+	if (/^(?:hy2|hysteria2):/i.test(link))
+		return { name: name || '—', proto: 'Hysteria 2', net: 'quic', host: m[2], port: m[3] };
 
 	var sec = params.security || 'none';
 	var net = params.type || 'tcp';
@@ -138,6 +141,48 @@ function renderCronError(initial) {
 	return box;
 }
 
+function renderImportStats(raw) {
+	var stats;
+	try { stats = JSON.parse(raw); } catch (e) { return ''; }
+	if (!stats || !stats.protocols) return '';
+	var names = { vless: 'VLESS', hy2: 'Hysteria 2', hysteria: 'Hysteria',
+		ss: 'Shadowsocks', vmess: 'VMess', trojan: 'Trojan', other: _('Другие') };
+	var reasons = { disabled: _('отключено'), unsupported: _('протокол не поддерживается'),
+		invalid: _('неподходящие параметры'), transport: _('транспорт не поддерживается') };
+	var rows = [], total = 0, selected = 0, duplicates = 0, skipped = 0;
+	Object.keys(names).forEach(function(key) {
+		var r = stats.protocols[key];
+		if (!r || !r.received) return;
+		var notes = [];
+		total += r.received;
+		selected += r.selected || 0;
+		duplicates += r.duplicates || 0;
+		Object.keys(reasons).forEach(function(reason) {
+			if (!r[reason]) return;
+			skipped += r[reason];
+			notes.push(reasons[reason] + ' (' + r[reason] + ')');
+		});
+		rows.push(E('tr', {}, [ names[key], r.received, r.duplicates || 0, r.selected || 0,
+			notes.join(', ') || '—' ].map(function(value) { return E('td', {}, [ String(value) ]); })));
+	});
+	if (!rows.length) return '';
+	return E('details', { 'class': 'pks-import' }, [
+		E('summary', { 'style': 'cursor:pointer;margin-top:10px' }, [
+			_('Разбор подписок · профилей %d · выходов %d · дублей %d · пропущено %d · отобрано %d')
+				.format(stats.profiles, total, duplicates, skipped, selected)
+		]),
+		E('div', { 'class': 'pks-scroll' }, E('table', { 'class': 'pks-tbl' }, [
+			E('thead', {}, E('tr', {}, [ _('Протокол'), _('Выходы'), _('Дубли'), _('Отобрано'), _('Причины пропуска') ]
+				.map(function(label) { return E('th', {}, [ label ]); }))),
+			E('tbody', {}, rows)
+		])),
+		E('div', { 'class': 'pks-cap' }, [
+			_('Отбор до объединения с ручными нодами. Сохранены SNI или short id у %d нод.').format(stats.pinned),
+			stats.groups ? ' ' + _('Профилей с несколькими выходами — %d. Podkop проверяет выходы отдельно через URLTest. Правила балансировки подписки не переносятся.').format(stats.groups) : ''
+		])
+	]);
+}
+
 function renderStatusInner(st) {
 	st = st || {};
 	var ok = (st.status === 'ok'), err = (st.status === 'error'), warn = (st.status === 'warn');
@@ -171,16 +216,18 @@ function renderStatusInner(st) {
 		E('div', { 'class': 'pks-cap' }, [
 			st.message ? String(st.message) + ' · ' : '',
 			_('секция') + ' ' + String(st.section || 'main')
-		])
+		]),
+		renderImportStats(st.stats)
 	];
 }
 
 function renderNodesPanel(nodes) {
 	nodes = Array.isArray(nodes) ? nodes : [];
-	var tbody = E('tbody', {});
+	var tbody = E('tbody', {}), hy2Count = 0;
 	nodes.forEach(function(link) {
-		var n = parseVless(link);
+		var n = parseNode(link);
 		if (!n) return;
+		if (n.proto === 'Hysteria 2') hy2Count++;
 		var proto = n.proto.replace('VLESS · ', '');
 		tbody.appendChild(E('tr', {}, [
 			E('td', {}, [ E('span', { 'class': 'pks-dot', 'style': 'background:#3fb950' }), n.name ]),
@@ -193,17 +240,28 @@ function renderNodesPanel(nodes) {
 	var cntPill = E('span', { 'class': 'pks-pill' }, [ String(tbody.children.length) ]);
 	var filter = E('input', {
 		'type': 'text', 'class': 'cbi-input-text pks-flt',
-		'placeholder': _('Фильтр по имени или хосту'),
+		'placeholder': _('Имя, хост или протокол'),
 		'style': 'width:230px;max-width:55%'
 	});
-	filter.addEventListener('input', function() {
-		var q = this.value.trim().toLowerCase(), shown = 0;
+	var hy2Filter = E('button', {
+		'type': 'button', 'class': 'btn cbi-button', 'aria-pressed': 'false',
+		'title': _('Показать только Hysteria 2. Нажмите ещё раз, чтобы снять фильтр.')
+	}, [ 'Hysteria 2 · ' + hy2Count ]);
+	function applyFilter() {
+		var q = filter.value.trim().toLowerCase(), shown = 0;
+		if (q === 'hy2' || q === 'hysteria2') q = 'hysteria 2';
+		hy2Filter.setAttribute('aria-pressed', String(q === 'hysteria 2'));
 		Array.prototype.forEach.call(tbody.children, function(tr) {
 			var ok = tr.textContent.toLowerCase().indexOf(q) > -1;
 			tr.style.display = ok ? '' : 'none';
 			if (ok) shown++;
 		});
 		cntPill.textContent = String(shown);
+	}
+	filter.addEventListener('input', applyFilter);
+	hy2Filter.addEventListener('click', function() {
+		filter.value = hy2Filter.getAttribute('aria-pressed') === 'true' ? '' : 'Hysteria 2';
+		applyFilter();
 	});
 
 	var body = tbody.children.length
@@ -221,7 +279,7 @@ function renderNodesPanel(nodes) {
 
 	return E('div', { 'id': 'podkop-nodes-panel', 'class': 'pks-card' }, [
 		E('div', { 'class': 'pks-bar' }, [
-			E('span', { 'class': 't' }, _('Активные ноды')), cntPill, filter
+			E('span', { 'class': 't' }, _('Активные ноды')), cntPill, hy2Count ? hy2Filter : '', filter
 		]),
 		body
 	]);
@@ -418,10 +476,10 @@ return view.extend({
 			  'По одной ссылке в строке.'));
 		o.placeholder = 'https://example.com/sub';
 
-		o = s.option(form.TextValue, 'manual_nodes', _('Ручные ноды (vless://)'),
-			_('Вставьте свои серверы, по одной ссылке vless:// в строке — они ' +
+		o = s.option(form.TextValue, 'manual_nodes', _('Ручные ноды'),
+			_('Вставьте свои серверы, по одной ссылке в строке — они ' +
 			  'добавляются в секцию наравне с нодами подписки и не затираются ' +
-			  'при обновлении. Строки без vless:// игнорируются.'));
+			  'при обновлении. Поддерживаются vless:// и, при включении ниже, hy2:// и hysteria2://.'));
 		o.rows = 6;
 		o.monospace = true;
 		o.placeholder = 'vless://uuid@host:443?type=tcp&security=reality&...#Имя';
@@ -441,6 +499,16 @@ return view.extend({
 			o.value(sec, (t && t !== 'urltest') ? (sec + ' — ' + t + ' (не URLTest)') : sec);
 		});
 		o.default = 'main';
+
+		o = s.option(form.Flag, 'vless', _('Импортировать VLESS из подписок'),
+			_('Ручные ссылки VLESS сохраняются. Если после отбора подписки не дадут ни одной ноды, текущий список останется без изменений.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.option(form.Flag, 'hy2', _('Включить Hysteria 2'),
+			_('JSON версии 2 и ссылки hy2:// или hysteria2:// с SNI и ALPN h3. Перед записью Sync проверяет импорт в Podkop.'));
+		o.default = '0';
+		o.rmempty = false;
 
 		o = s.option(form.Flag, 'deduplicate', _('Удалять дубликаты серверов'));
 		o.default = '1';

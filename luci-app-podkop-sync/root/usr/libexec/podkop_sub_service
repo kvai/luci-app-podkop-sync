@@ -17,7 +17,7 @@
 ROOT="${PODKOP_SUB_ROOT:-}"
 # Версия плагина (показывается в LuCI). Должна совпадать с PKG_VERSION в
 # Makefile — за этим следит tests/test_sync.py.
-VERSION="1.2.2"
+VERSION="1.3.0"
 # Номер сборки: GitHub Actions подставляет сюда и в PKG_RELEASE порядковый номер
 # запуска, чтобы каждая сборка была «новее» предыдущей и opkg обновлял пакет
 # поверх без удаления. «dev» — файлы выложены вручную (dev-deploy.sh).
@@ -51,6 +51,10 @@ count_lines() {
 # --- запись статуса в /etc/config/podkop_sub -------------------------------
 set_status() {
 	# $1=status  $2=message  [$3=count]
+	# Отчёт относится только к этой попытке. Не показывать старый при ошибке загрузки.
+	local stats=""
+	[ -s "$WORK/stats.json" ] && stats=$(cat "$WORK/stats.json")
+	uci -q set podkop_sub.config.last_stats="$stats"
 	uci -q set podkop_sub.config.last_status="$1"
 	uci -q set podkop_sub.config.last_message="$2"
 	uci -q set podkop_sub.config.last_update="$(date +%s)"
@@ -67,6 +71,8 @@ load_cfg() {
 	config_load podkop_sub
 	config_get ENABLED      config enabled         "1"
 	config_get SECTION      config section         "main"
+	config_get VLESS        config vless            "1"
+	config_get HY2          config hy2              "0"
 	config_get DEDUP        config deduplicate      "1"
 	config_get PRESERVE     config preserve_manual  "1"
 	config_get STICKY       config sticky          "1"
@@ -104,8 +110,8 @@ store_registry() {
 	# $1 = секция, $2 = файл реестра (наши ссылки), $3 = файл источников
 	local mf="$(managed_file "$1")" of="$(origins_file "$1")"
 	mkdir -p "$MANAGED_DIR" || return 1
-	cp "$2" "$mf.tmp" && mv "$mf.tmp" "$mf" || return 1
-	cp "$3" "$of.tmp" && mv "$of.tmp" "$of" || return 1
+	(umask 077; cp "$2" "$mf.tmp") && mv "$mf.tmp" "$mf" || return 1
+	(umask 077; cp "$3" "$of.tmp") && mv "$of.tmp" "$of" || return 1
 }
 
 # Менеджер пакетов системы: apk (OpenWrt 25.12+) или opkg (24.10 и старше).
@@ -184,7 +190,7 @@ podkop_fingerprint() {
 # Набор нод без того, что меняется от скачивания к скачиванию (имя, SNI,
 # short id): для сравнения «это тот же набор, что уже был отвергнут».
 stable_signature() {
-	sed -e 's/#.*$//' -e 's/[?&]sni=[^&]*//' -e 's/[?&]sid=[^&]*//' "$1" | sort -u
+	sed -e 's/#.*$//' -e '/^vless:/s/[?&]sni=[^&]*//' -e '/^vless:/s/[?&]sid=[^&]*//' "$1" | sort -u
 }
 
 # Записать список ссылок из файла в секцию podkop и закоммитить — одним commit.
@@ -302,7 +308,7 @@ do_sync() {
 	[ "$switch" = 1 ] && { newmode="urltest"; backmode="${oldmode:--}"; }
 
 	rm -rf "$WORK"
-	mkdir -p "$WORK" || { log err "cannot create $WORK"; return 1; }
+	(umask 077; mkdir "$WORK") || { log err "cannot create $WORK"; return 1; }
 	local links="$WORK/links.txt"
 	: > "$links"
 	local count=0 nosub=0 persub="" stuck=0 trnote="" mtr=0 deadn=0 newsni=0
@@ -316,13 +322,37 @@ do_sync() {
 		# ручные сохраняем (links остаётся пустым)
 		nosub=1
 		log info "no subscription URLs — clearing managed nodes, keeping manual"
-	else
-		# зависимости (python3/curl) нужны только когда реально качаем/парсим
+	fi
+	if [ "$nosub" = 0 ] || [ "$HY2" = 1 ]; then
 		if ! check_deps; then
 			set_status "error" "Не удалось установить зависимости (python3-light/curl)" ""
 			return 1
 		fi
+	fi
 
+	# При первом включении проверяем импорт на тестовой ссылке. Уже добавленные
+	# HY2 нельзя потерять при сбое проверки — проверим весь новый набор перед записью.
+	local hyflag="" hynote="" vflag=""
+	[ "$VLESS" = 0 ] && vflag=--no-vless
+	if [ "$HY2" = 1 ]; then
+		if grep -q '^hy2://' "$(managed_file "$SECTION")" 2>/dev/null || grep -q '^hy2://' "$cur"; then
+			hyflag=--hy2
+		else
+			echo 'hy2://test@192.0.2.1:443?alpn=h3&sni=s.example.net#Test' > "$WORK/probe.links"
+			if sh "$ROOT/usr/libexec/podkop_sub_dryrun" "$SECTION" "$WORK/probe.links" "$WORK/probe.json" "$newmode" >/dev/null 2>&1 &&
+			   "$PYTHON" "$PARSER" --section "$SECTION" --check-hy2 "$WORK/probe.json" "$WORK/probe.links" >/dev/null 2>&1; then
+				hyflag=--hy2
+			else
+				hynote=" · Hysteria 2 пропущена: импорт не подтверждён"
+			fi
+		fi
+	fi
+
+	if [ "$nosub" = 0 ]; then
+		if [ -n "$vflag" ] && [ -z "$hyflag" ]; then
+			set_status "error" "Для подписок нет доступного протокола. Включите VLESS или Hysteria 2. Список НЕ изменён.$hynote" ""
+			return 1
+		fi
 		# Скачиваем каждую подписку отдельно и считаем ноды по каждой. В persub —
 		# сводка по каждой (для UI: понятно, какая в ауте). URL в лог не пишем:
 		# в нём токен подписки.
@@ -344,10 +374,13 @@ do_sync() {
 			if curl -fsSL --max-redirs 3 --proto '=http,https' --proto-redir '=http,https' \
 				--max-filesize 2097152 -A "$USER_AGENT" \
 				--connect-timeout 10 --max-time 30 -o "$part" -- "$url"; then
-				c=$("$PYTHON" "$PARSER" --transports "$transports" "$part" 2>"$WORK/sub_$i.err" | grep -c .)
+				c=$("$PYTHON" "$PARSER" $hyflag $vflag --transports "$transports" "$part" 2>"$WORK/sub_$i.err" | grep -c .)
 				c="${c:-0}"
 				if [ "$c" -gt 0 ]; then
 					parts="$parts $part"; ok=$((ok + 1)); persub="$persub #$i=$c"
+				elif grep -q '^Отключено по протоколу:' "$WORK/sub_$i.err"; then
+					parts="$parts $part"; ok=$((ok + 1))
+					persub="$persub #$i=0(протокол отключён)"
 				elif grep -q '^Пропущено из-за транспорта' "$WORK/sub_$i.err" 2>/dev/null; then
 					# ноды есть, но все с транспортом, которого podkop не умеет: это не
 					# сбой подписки, остальные подписки из-за неё блокировать нельзя
@@ -378,6 +411,7 @@ do_sync() {
 		[ "$DEDUP" = "0" ] && pflag="--all"
 		# у работающих нод оставляем прежние SNI и short id (см. podkop_sync.py)
 		local sflag=""
+		[ -n "$hyflag" ] && sflag="--order $cur"
 		if [ "$STICKY" = "1" ] && fetch_health "$WORK/proxies.json"; then
 			sflag="--stick $cur --health $WORK/proxies.json --section $SECTION --dead-out $WORK/dead.txt"
 			# Ноды, которые не работали и в прошлый раз (им уже выдавали свежие SNI и
@@ -405,12 +439,16 @@ do_sync() {
 					done ;;
 			esac
 		fi
-		if ! "$PYTHON" "$PARSER" --transports "$transports" --origins "$WORK/origins.sub" $pflag $sflag $parts > "$links" 2>"$WORK/err.log"; then
-			set_status "error" "Ошибка парсера: $(tail -n 1 "$WORK/err.log")" ""
+		if ! "$PYTHON" "$PARSER" $hyflag $vflag --stats "$WORK/stats.json" --transports "$transports" --origins "$WORK/origins.sub" $pflag $sflag $parts > "$links" 2>"$WORK/err.log"; then
+			set_status "error" "Ошибка парсера. Список НЕ изменён." ""
 			log err "parser failed"
 			return 1
 		fi
 		count=$(count_lines "$links")
+		if [ "$count" = 0 ] && grep -q '^Отключено по протоколу:' "$WORK/err.log"; then
+			set_status "error" "После выбора протоколов в подписках нет подходящих нод. Список НЕ изменён.$hynote" ""
+			return 1
+		fi
 		stuck=$(sed -n 's/^Закреплено нод: //p' "$WORK/err.log")
 		case "$stuck" in ''|*[!0-9]*) stuck=0 ;; esac
 		trnote=$(sed -n 's/^Пропущено из-за транспорта: //p' "$WORK/err.log" | head -n 1)
@@ -428,13 +466,21 @@ do_sync() {
 	local ourlinks="$WORK/our.txt"
 	: > "$ourlinks"
 	local mcount=0 mskip=0 mt
-	# ручные ноды: по одной vless:// в строке. Обрезаем пробелы по краям; строки
+	# ручные ноды: по одной ссылке в строке. Обрезаем пробелы по краям; строки
 	# с пробелом ВНУТРИ ссылки пропускаем (незакодированный фрагмент сломал бы
 	# разбор ссылки в podkop).
 	printf '%s' "$MANUAL" | tr -d '\r' > "$WORK/manual_raw.txt"
 	while IFS= read -r ml || [ -n "$ml" ]; do
 		ml=$(printf '%s' "$ml" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 		case "$ml" in
+			hy2://*|hysteria2://*)
+				[ -n "$hyflag" ] || continue
+				case "$ml" in *[[:space:]]*) mskip=$((mskip + 1)); continue ;; esac
+				ml=$(printf '%s\n' "$ml" | "$PYTHON" "$PARSER" --hy2 2>/dev/null) || continue
+				case "$ml" in
+					hy2://*) printf '%s\n' "$ml" >> "$ourlinks"; printf '%s\n' "$ml" >> "$WORK/manual_ok.txt"
+						mcount=$((mcount + 1)) ;;
+				esac ;;
 			vless://*)
 				case "$ml" in
 					*[[:space:]]*)
@@ -516,6 +562,7 @@ do_sync() {
 		[ "$deadn" -gt 0 ] && summary="$summary · не отвечают: $deadn"
 		[ "$newsni" -gt 0 ] && summary="$summary · приняты новые параметры с сервера: $newsni"
 	fi
+	summary="$summary$hynote"
 	local slvl="ok"
 
 	# Пустой список в podkop писать нельзя: с ним podkop не стартует вовсе.
@@ -591,15 +638,25 @@ do_sync() {
 	# останавливая. Если podkop с этим списком не запустится — узнаём это сейчас,
 	# а не после того, как он остановит sing-box и DNS. Нужна, только когда
 	# перезапуск вообще предстоит.
-	# При переключении режима проверяем всегда, даже у выключенного podkop: иначе новый
+	# При добавлении HY2 или смене режима проверяем и у выключенного podkop: иначе новый
 	# режим впервые проверился бы при ручном запуске, где отката нет.
-	if [ "$switch" = 1 ] || { [ "$(links_signature "$cur")" != "$(links_signature "$new")" ] && podkop_should_run; }; then
+	local checkhy=0 sensitive=0
+	grep -Eq '^(hy2|hysteria2)://' "$ourlinks" && checkhy=1
+	grep -Eq '^(hy2|hysteria2)://' "$cur" "$new" && sensitive=1
+	if [ "$checkhy" = 1 ] || [ "$switch" = 1 ] || { [ "$(links_signature "$cur")" != "$(links_signature "$new")" ] && podkop_should_run; }; then
 		local drc=0
 		sh "$ROOT/usr/libexec/podkop_sub_dryrun" "$SECTION" "$new" "$WORK/dry.json" "$newmode" >/dev/null 2>&1 || drc=$?
+		if [ "$checkhy" = 1 ] && { [ "$drc" != 0 ] ||
+			! "$PYTHON" "$PARSER" --section "$SECTION" --check-hy2 "$WORK/dry.json" "$new" >/dev/null 2>&1; }; then
+			set_status "error" "Не удалось проверить импорт Hysteria 2 в Podkop. Список НЕ изменён. $summary" ""
+			log warn "Hysteria 2 preflight failed"
+			return 1
+		fi
 		if [ "$drc" = 1 ]; then
 			local dwhy
 			dwhy=$(sed -n 's/^\[fatal\] //p' "$WORK/dry.json.log" 2>/dev/null | head -n 1 | cut -c1-160)
 			[ -n "$dwhy" ] || dwhy=$(sed -e 's/\x1b\[[0-9;]*m//g' "$WORK/dry.json.err" 2>/dev/null | head -n 1 | cut -c1-160)
+			[ "$sensitive" = 1 ] && dwhy=""
 			set_status "error" "Podkop не сможет запуститься с этим набором нод — список НЕ изменён, VPN работает как прежде (проверено без перезапуска). Причина: ${dwhy:-не определена}. $summary" ""
 			log warn "preflight: podkop would not start with the new nodes — nothing applied"
 			return 1
@@ -659,6 +716,7 @@ do_sync() {
 			slvl="error"; applied=0
 			local why
 			why=$(logread 2>/dev/null | sed -n "/$mark/,\$p" | sed -n 's/.*podkop: \[fatal\] //p' | head -n 1 | cut -c1-160)
+			[ "$sensitive" = 1 ] && why=""
 			[ -n "$why" ] && why=" Причина: $why"
 			log err "podkop did not come up with the new nodes — rolling back"
 			if [ "$(count_lines "$cur")" -eq 0 ] && [ "$switch" = 0 ]; then
@@ -680,7 +738,7 @@ do_sync() {
 					else
 					# Прежний список поднялся, новый — нет: значит, дело именно в новых
 					# нодах. Только в этом случае запоминаем набор как отвергнутый.
-					mkdir -p "$MANAGED_DIR" && { podkop_fingerprint; stable_signature "$new"; } > "$rejected"
+					mkdir -p "$MANAGED_DIR" && (umask 077; { podkop_fingerprint; stable_signature "$new"; } > "$rejected")
 					rnote=" Podkop НЕ принял новые ноды — возвращён прежний список ($total), VPN работает на нём.$why"
 					log warn "rolled back to the previous $total nodes"
 					fi
@@ -905,7 +963,8 @@ run_timer() {
 cmd_status() {
 	config_load podkop_sub
 	config_get SECTION config section "main"
-	local st ms up sub man
+	local st ms up sub man stats
+	config_get stats config last_stats ""
 	config_get st  config last_status  ""
 	config_get ms  config last_message ""
 	config_get up  config last_update  "0"
@@ -917,10 +976,27 @@ cmd_status() {
 	# Разбор ссылки на имя/протокол/хост/порт делает main.js (decodeURIComponent).
 	local nodes_json="" cnt=0
 	status_add() {
+		# Пароль HY2 может совпадать с UUID VLESS. Для таблицы нужны
+		# только адрес, имя, транспорт и тип защиты.
+		local scheme hp="${1%%#*}" name="" query="" pair params="" sep="?"
 		case "$1" in
-			vless://*) ;;
+			hy2://*|hysteria2://*) scheme=hy2 ;;
+			vless://*) scheme=vless ;;
 			*) return 0 ;;
 		esac
+		case "$1" in *'#'*) name="#${1#*#}" ;; esac
+		case "$hp" in *\?*) query="${hp#*\?}"; hp="${hp%%\?*}" ;; esac
+		case "$hp" in *@*) hp="${hp##*@}" ;; *) return 0 ;; esac
+		case "$hp" in *:*) ;; *) return 0 ;; esac
+		while [ "$scheme" = vless ] && [ -n "$query" ]; do
+			pair="${query%%&*}"
+			case "$pair" in
+				type=tcp|type=raw|type=ws|type=grpc|type=xhttp|type=splithttp|security=reality|security=tls|security=none)
+					params="$params$sep$pair"; sep="&" ;;
+			esac
+			case "$query" in *'&'*) query="${query#*&}" ;; *) break ;; esac
+		done
+		set -- "$scheme://hidden@$hp$params$name"
 		[ -n "$nodes_json" ] && nodes_json="$nodes_json,"
 		nodes_json="$nodes_json\"$(printf '%s' "$1" | json_escape)\""
 		cnt=$((cnt + 1))
@@ -939,12 +1015,12 @@ cmd_status() {
 	podkop_installed || hasp="false"
 	# пока идёт синхронизация, podkop перезапускается — состояние покажем по её окончании
 	[ "$running" = "true" ] || route="$(route_state)"
-	printf '{"running":%s,"podkop":%s,"route":"%s","version":"%s","status":"%s","message":"%s","last_update":%s,"count":%s,"sub":%s,"manual":%s,"section":"%s","nodes":[%s]}\n' \
+	printf '{"running":%s,"podkop":%s,"route":"%s","version":"%s","status":"%s","message":"%s","last_update":%s,"count":%s,"sub":%s,"manual":%s,"section":"%s","stats":"%s","nodes":[%s]}\n' \
 		"$running" "$hasp" "$route" "$VERSION-$([ "$RELEASE" = dev ] && echo dev || echo "r$RELEASE")" \
 		"$(printf '%s' "$st" | json_escape)" \
 		"$(printf '%s' "$ms" | json_escape)" \
 		"${up:-0}" "$cnt" "${sub:-0}" "${man:-0}" "$(printf '%s' "$SECTION" | json_escape)" \
-		"$nodes_json"
+		"$(printf '%s' "$stats" | json_escape)" "$nodes_json"
 }
 
 # ---------------------------------------------------------------------------

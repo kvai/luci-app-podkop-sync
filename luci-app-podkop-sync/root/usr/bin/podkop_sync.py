@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-podkop_sync.py — универсальный парсер прокси-подписок для podkop (VLESS only).
+podkop_sync.py — универсальный парсер прокси-подписок для podkop (VLESS и Hysteria 2).
 
 Вход (stdin или файл):
   * Xray/v2ray JSON config: объект с "outbounds" или массив таких объектов.
   * Base64-подписка: base64 от списка URI (по одному на строку).
-  * Plain-список URI: текст со строками vless://...
+  * Plain-список URI: текст со строками vless://, hy2:// или hysteria2://
 
-Выход: готовые vless://...#name ссылки в формате podkop, по одной на строку в stdout.
+Выход: готовые vless:// и hy2:// ссылки в формате podkop, по одной на строку в stdout.
 Диагностика идёт в stderr, чтобы не мешать пайпу.
 
 Зависимости: только стандартная библиотека, доступная в python3-light
@@ -116,6 +116,8 @@ def _node_signature(node):
     нода может прийти дважды с разными SNI (например, отдельной строкой и в
     составе «авто»-группы) — это один сервер, а не два.
     """
+    if node.get("protocol") == "hy2":
+        return sticky_key(node)
     p = node["params"]
     return (
         node["address"],
@@ -171,7 +173,37 @@ def check_endpoint(uuid, address, port):
 # Разбор Xray/v2ray JSON outbound -> node
 # --------------------------------------------------------------------------
 
+def hy2_node(host, port, password, sni, remark):
+    if (not isinstance(password, str) or not password or re.search(r"[\x00-\x1f\x7f\ufffd\ud800-\udfff]", password)
+            or not isinstance(sni, str) or not _HOST_RE.fullmatch(sni)
+            or not isinstance(host, str) or not _HOST_RE.fullmatch(host)
+            or not re.fullmatch("[0-9]{1,5}", str(port))):
+        return skip("некорректные параметры Hysteria 2")
+    checked = check_endpoint("hy2", host, port)
+    if not checked:
+        return None
+    return {"protocol": "hy2", "password": password, "address": host, "port": checked[2],
+            "params": {"sni": sni, "alpn": "h3"}, "raw_remark": remark or "Server"}
+
+
 def node_from_outbound(outbound, raw_remark):
+    if not isinstance(outbound, dict):
+        return None
+    if outbound.get("protocol") == "hysteria":
+        settings, stream = outbound.get("settings"), outbound.get("streamSettings")
+        if not isinstance(settings, dict) or not isinstance(stream, dict):
+            return None
+        hy, tls = stream.get("hysteriaSettings"), stream.get("tlsSettings")
+        if not isinstance(hy, dict) or not isinstance(tls, dict):
+            return None
+        if (settings.get("version") != 2 or hy.get("version") != 2
+                or stream.get("security") != "tls" or tls.get("alpn") != ["h3"]
+                or stream.get("network", "hysteria") != "hysteria" or hy.get("obfs")):
+            return None
+        if not isinstance(raw_remark, str):
+            raw_remark = "Server"
+        return hy2_node(settings.get("address"), settings.get("port"), hy.get("auth"),
+                        tls.get("serverName"), raw_remark)
     if outbound.get("protocol") != "vless":
         return None
 
@@ -263,7 +295,48 @@ def node_from_outbound(outbound, raw_remark):
     }
 
 
-def nodes_from_json(data):
+class ImportStats:
+    """Только счётчики. Ключи и подписи из подписки в отчёт не попадают."""
+    def __init__(self):
+        self.profiles = self.groups = self.pinned = 0
+        self.protocols = {}
+
+    def add(self, protocol, key, count=1):
+        row = self.protocols.setdefault(protocol, defaultdict(int))
+        row[key] += count
+
+    def report(self):
+        return dict(profiles=self.profiles, groups=self.groups, pinned=self.pinned,
+                    protocols=self.protocols)
+
+
+def classify(protocol):
+    if protocol in ("freedom", "direct", "blackhole", "block", "dns", "loopback"):
+        return None
+    if protocol in ("hy2", "hysteria2"):
+        return "hy2"
+    if protocol in ("ss", "shadowsocks"):
+        return "ss"
+    if protocol in ("vless", "hysteria", "vmess", "trojan"):
+        return protocol
+    return "other"
+
+
+def include_node(node, protocol, hy2, vless, stats):
+    if stats:
+        stats.add(protocol, "received")
+    if not node:
+        if stats:
+            stats.add(protocol, "invalid" if protocol in ("vless", "hy2") else "unsupported")
+        return False
+    if not (hy2 if protocol == "hy2" else vless):
+        if stats:
+            stats.add(protocol, "disabled")
+        return False
+    return True
+
+
+def nodes_from_json(data, hy2=True, vless=True, stats=None):
     if isinstance(data, dict) and "outbounds" in data:
         items = [data]
     elif isinstance(data, list):
@@ -277,10 +350,24 @@ def nodes_from_json(data):
             continue
         remark = item.get("remarks", "Server")
         found = []
+        exits = 0
         for ob in item.get("outbounds", []) or []:
+            if not isinstance(ob, dict):
+                continue
+            protocol = classify(ob.get("protocol"))
+            if not protocol:
+                continue
+            exits += 1
+            if protocol == "hysteria":
+                settings = ob.get("settings")
+                if isinstance(settings, dict) and settings.get("version") == 2:
+                    protocol = "hy2"
             node = node_from_outbound(ob, remark)
-            if node:
+            if include_node(node, protocol, hy2, vless, stats):
                 found.append(node)
+        if stats:
+            stats.profiles += 1
+            stats.groups += int(exits > 1)
         # Профиль с несколькими серверами — это группа (автовыбор, балансировщик):
         # его название относится к группе, а не к каждому серверу в ней.
         for node in found:
@@ -295,6 +382,23 @@ def nodes_from_json(data):
 
 def node_from_uri(uri):
     uri = uri.strip()
+    if uri.lower().startswith(("hy2://", "hysteria2://")):
+        body, _, frag = uri.split("://", 1)[1].partition("#")
+        endpoint, _, query = body.partition("?")
+        password, _, server = endpoint.rpartition("@")
+        host, _, port = server.rstrip("/").rpartition(":")
+        if re.search(r"[@/]|%(?![\da-fA-F]{2})", password):
+            return None
+        params = {}
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key not in ("sni", "alpn") or key in params:
+                return None
+            params[key] = unq(value)
+        if params.get("alpn") != "h3":
+            return None
+        return hy2_node(host, port, unq(password, plus=False), params.get("sni"),
+                        unq(frag, plus=False).strip())
     if not uri.lower().startswith("vless://"):
         return None
     # Сначала отрезаем #имя и ?параметры, и только потом делим host:port —
@@ -340,14 +444,21 @@ def node_from_uri(uri):
     }
 
 
-def nodes_from_uri_list(text):
+def nodes_from_uri_list(text, hy2=True, vless=True, stats=None):
     nodes = []
     for line in text.splitlines():
         line = line.strip()
-        if line.lower().startswith("vless://"):
-            node = node_from_uri(line)
-            if node:
-                nodes.append(node)
+        match = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*)://", line)
+        if not match:
+            continue
+        protocol = classify(match.group(1).lower())
+        if not protocol:
+            continue
+        if stats:
+            stats.profiles += 1
+        node = node_from_uri(line)
+        if include_node(node, protocol, hy2, vless, stats):
+            nodes.append(node)
     return nodes
 
 
@@ -375,7 +486,7 @@ def _try_base64(text):
     return None
 
 
-def parse_input(text):
+def parse_input(text, hy2=True, vless=True, stats=None):
     """Определить формат и вернуть список узлов."""
     stripped = text.strip()
     if not stripped:
@@ -384,18 +495,18 @@ def parse_input(text):
     # 1) JSON
     if stripped[0] in "{[":
         try:
-            return nodes_from_json(json.loads(stripped))
+            return nodes_from_json(json.loads(stripped), hy2, vless, stats)
         except (ValueError, TypeError) as e:
             print("Не удалось разобрать как JSON: %s" % e, file=sys.stderr)
 
     # 2) уже готовые vless:// ссылки в открытом виде
-    if "vless://" in stripped:
-        return nodes_from_uri_list(stripped)
+    if "://" in stripped:
+        return nodes_from_uri_list(stripped, hy2, vless, stats)
 
     # 3) base64-подписка
     decoded = _try_base64(stripped)
     if decoded is not None:
-        return nodes_from_uri_list(decoded)
+        return nodes_from_uri_list(decoded, hy2, vless, stats)
 
     return []
 
@@ -416,6 +527,8 @@ STICKY_FIELDS = ("sni", "sid")
 def sticky_key(node):
     """Всё, что определяет ноду, кроме закрепляемых полей и имени."""
     p = node["params"]
+    if node.get("protocol") == "hy2":
+        return ("hy2", node["address"], node["port"], node["password"], p["sni"])
     return (node["uuid"], node["address"], str(node["port"]),
             tuple(sorted((k, v) for k, v in p.items() if k not in STICKY_FIELDS)))
 
@@ -466,7 +579,7 @@ def keep_current_order(nodes, current_links):
 def key_of_link(link):
     """Ключ ноды по ссылке, строкой (для файлов состояния); None для негодной ссылки."""
     node = node_from_uri(link)
-    return repr(sticky_key(node)) if node else None
+    return repr(sticky_key(node)) if node and node.get("protocol") != "hy2" else None
 
 
 def sni_consensus(samples):
@@ -484,6 +597,8 @@ def sni_consensus(samples):
     for sample in samples:
         got = {}
         for node in sample:
+            if node.get("protocol") == "hy2":
+                continue
             got.setdefault(repr(sticky_key(node)), set()).add(node["params"].get("sni", ""))
         for key, snis in got.items():
             seen[key].append(snis)
@@ -526,7 +641,7 @@ def apply_sticky(nodes, current_links, health, section, assume_working=False,
     for i, link in enumerate(current_links, 1):
         # podkop называет выходы <секция>-<номер ссылки>-out
         cur = node_from_uri(link)
-        if not cur:
+        if not cur or cur.get("protocol") == "hy2":
             continue
         wanted = consensus.get(repr(sticky_key(cur)))
         if wanted is not None and wanted != cur["params"].get("sni", ""):
@@ -559,6 +674,7 @@ def apply_sticky(nodes, current_links, health, section, assume_working=False,
                 node["params"][field] = cur["params"][field]
             else:
                 node["params"].pop(field, None)
+        node["_pinned"] = bool(cur["params"].get("sni") or cur["params"].get("sid"))
         kept += 1
     return kept
 
@@ -567,7 +683,7 @@ def apply_sticky(nodes, current_links, health, section, assume_working=False,
 # Дедуп, нумерация, генерация ссылок
 # --------------------------------------------------------------------------
 
-def render_links(nodes, deduplicate=True, origins=None):
+def render_links(nodes, deduplicate=True, origins=None, stats=None):
     """origins — список, в который (если передан) кладутся номера источников
     для каждой выданной ссылки, в том же порядке."""
     if deduplicate:
@@ -589,6 +705,8 @@ def render_links(nodes, deduplicate=True, origins=None):
                 order.append(sig)
             else:
                 # при равной редкости выбор тоже не должен зависеть от порядка выдачи
+                if stats:
+                    stats.add(node.get("protocol", "vless"), "duplicates")
                 old = best[sig]
                 a, b = node["raw_remark"], old["raw_remark"]
                 if (node.get("group_size", 1), freq[a], b) < (old.get("group_size", 1), freq[b], a):
@@ -608,12 +726,19 @@ def render_links(nodes, deduplicate=True, origins=None):
             name = "%s #%d" % (name, idx[name])
         query = build_query(node["params"])
         frag = encode_fragment(name)
-        link = "vless://%s@%s:%s?%s#%s" % (
-            node["uuid"], node["address"], node["port"], query, frag)
+        scheme = node.get("protocol", "vless")
+        user = encode_fragment(node["password"]) if scheme == "hy2" else node["uuid"]
+        link = "%s://%s@%s:%s?%s#%s" % (
+            scheme, user, node["address"], node["port"], query, frag)
         # последний рубеж: в ссылке не должно быть пробелов и управляющих символов
         if _BAD_CHARS_RE.search(link):
+            if stats:
+                stats.add(scheme, "invalid")
             skip("недопустимые символы в ссылке")
             continue
+        if stats:
+            stats.add(scheme, "selected")
+            stats.pinned += int(node.get("_pinned", False))
         links.append(link)
         if origins is not None:
             origins.append(node.get("source", 0))
@@ -622,9 +747,31 @@ def render_links(nodes, deduplicate=True, origins=None):
 
 # --------------------------------------------------------------------------
 
+def check_hy2_config(path, links, section):
+    """Проверить фактический импорт по тегам URLTest, включая декодирование пароля."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            out = {o.get("tag"): o for o in json.load(f)["outbounds"]}
+        with open(links, encoding="utf-8") as f:
+            for i, line in enumerate(f, 1):
+                if not line.startswith(("hy2://", "hysteria2://")):
+                    continue
+                node = node_from_uri(line)
+                ob = out["%s-%d-out" % (section, i)]
+                tls = ob["tls"]
+                if (not node or ob["type"] != "hysteria2" or ob["server"] != node["address"]
+                        or ob["server_port"] != node["port"] or ob["password"] != node["password"]
+                        or tls["enabled"] is not True or tls.get("insecure")
+                        or tls["server_name"] != node["params"]["sni"] or tls["alpn"] != ["h3"]):
+                    return False
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(
-        description="Парсер VLESS-подписок (JSON/Base64/URI) -> vless:// ссылки для podkop"
+        description="Парсер подписок VLESS и Hysteria 2 (JSON/Base64/URI) для podkop"
     )
     ap.add_argument("files", nargs="*", default=None,
                     help="Файлы подписок (каждый парсится как отдельный "
@@ -658,7 +805,15 @@ def main():
                          "запущен и ещё не успел их проверить)")
     ap.add_argument("--section", default="main",
                     help="Имя секции podkop (для тегов выходов sing-box)")
+    ap.add_argument("--hy2", action="store_true", help="Включить Hysteria 2 (TLS, h3)")
+    ap.add_argument("--no-vless", action="store_true", help="Не импортировать VLESS из подписок")
+    ap.add_argument("--stats", metavar="FILE", help="Сохранить счётчики импорта в JSON")
+    ap.add_argument("--check-hy2", nargs=2, metavar=("CONFIG", "LINKS"))
+    ap.add_argument("--order", help="Сохранить порядок без закрепления SNI")
     args = ap.parse_args()
+    stats = ImportStats()
+    if args.check_hy2:
+        return 0 if check_hy2_config(*args.check_hy2, args.section) else 1
 
     # Каждый источник (файл) детектится и парсится отдельно — форматы могут
     # различаться (base64 / JSON / plain). Дедуп и нумерация — глобально.
@@ -668,12 +823,12 @@ def main():
             for index, path in enumerate(args.files, 1):
                 # utf-8-sig: BOM в начале файла не должен «съедать» первую ноду
                 with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
-                    parsed = parse_input(f.read())
+                    parsed = parse_input(f.read(), args.hy2, not args.no_vless, stats)
                 for node in parsed:
                     node["source"] = index
                 nodes.extend(parsed)
         else:
-            nodes.extend(parse_input(sys.stdin.read()))
+            nodes.extend(parse_input(sys.stdin.read(), args.hy2, not args.no_vless, stats))
     except OSError as e:
         print("Ошибка чтения входных данных: %s" % e, file=sys.stderr)
         return 1
@@ -683,10 +838,11 @@ def main():
         kept_nodes, dropped = [], defaultdict(int)
         for node in nodes:
             transport = node["params"].get("type", "tcp")
-            if transport in allowed:
+            if node.get("protocol") == "hy2" or transport in allowed:
                 kept_nodes.append(node)
             else:
-                dropped[transport] += 1
+                stats.add("vless", "transport")
+                dropped[transport if transport in ("tcp", "raw", "ws", "grpc", "xhttp", "splithttp", "kcp", "quic", "http", "httpupgrade") else "other"] += 1
         nodes = kept_nodes
         if dropped:
             # одна строка для бэкенда: он покажет её в статусе
@@ -712,11 +868,11 @@ def main():
         for path in args.sample:
             try:
                 with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
-                    samples.append(parse_input(f.read()))
+                    samples.append(parse_input(f.read(), hy2=False))
             except OSError:
                 pass
         switched = []
-        kept = apply_sticky(nodes, current, load_health(args.health or ""), args.section,
+        apply_sticky(nodes, current, load_health(args.health or ""), args.section,
                             assume_working=args.assume_working, frozen=frozen, dead_out=dead,
                             retry_own=args.retry_own, consensus=sni_consensus(samples),
                             switched=switched)
@@ -730,10 +886,21 @@ def main():
             except OSError as e:
                 print("Не удалось записать список неработающих нод: %s" % e, file=sys.stderr)
         keep_current_order(nodes, current)
-        print("Закреплено нод: %d" % kept, file=sys.stderr)
+
+    elif args.order:
+        with open(args.order, encoding="utf-8") as f:
+            keep_current_order(nodes, f)
 
     origins = [] if args.origins else None
-    links = render_links(nodes, deduplicate=not args.all, origins=origins)
+    links = render_links(nodes, deduplicate=not args.all, origins=origins, stats=stats)
+    if args.stick:
+        print("Закреплено нод: %d" % stats.pinned, file=sys.stderr)
+    disabled = sum(row["disabled"] for row in stats.protocols.values())
+    if disabled:
+        print("Отключено по протоколу: %d" % disabled, file=sys.stderr)
+    if args.stats:
+        with open(args.stats, "w", encoding="utf-8") as f:
+            json.dump(stats.report(), f, separators=(",", ":"))
     if args.origins:
         try:
             with open(args.origins, "w", encoding="utf-8") as f:

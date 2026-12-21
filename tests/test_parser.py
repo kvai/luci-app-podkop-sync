@@ -105,13 +105,12 @@ dup_nodes = ps.parse_input(REAL + "\n" + REAL)
 check("dedup: collapses identical", len(ps.render_links(dup_nodes, True)) == 1)
 check("--all: keeps duplicates", len(ps.render_links(dup_nodes, False)) == 2)
 
-# 8) авто-нумерация одинаковых имён
+# 8) оставляем исходное имя даже при совпадении
 same = [ps.node_from_uri(REAL),
         ps.node_from_uri(REAL.replace("node.example.net", "other.example.net"))]
-numbered = ps.render_links(same, deduplicate=True)
-check("numbering: appends #1/#2",
-      any("%20%231" in l for l in numbered) and any("%20%232" in l for l in numbered),
-      str(numbered))
+rendered = ps.render_links(same, deduplicate=True)
+check("preserve identical names", len(rendered) == 2 and
+      all(l.split("#")[-1] == ps.encode_fragment(same[0]["raw_remark"]) for l in rendered))
 
 # 9) не-VLESS протоколы молча пропускаются
 mixed = "vless://u@h:443?type=tcp#a\nss://xxxx@h:8388#b\ntrojan://p@h:443#c"
@@ -435,6 +434,13 @@ stats = ps.ImportStats()
 all_links = ps.render_links(ps.parse_input(json.dumps(data), hy2=False, stats=stats), deduplicate=False, stats=stats)
 check("all keeps duplicates and accounts for disabled protocol", len(all_links) == 3
       and stats.protocols["hy2"]["disabled"] == 1 and not stats.protocols["vless"].get("duplicates"))
+
+# URL-секция Podkop должна получить декодированный пароль Hysteria 2.
+url_hy = "hy2://demo%40key@h.example.net:443?alpn=h3&sni=s.example.net#Test"
+url_ob = dict(type="hysteria2", server="h.example.net", server_port=443, password="demo@key",
+              tls=dict(enabled=True, server_name="s.example.net", alpn=["h3"]))
+check("URL accepts decoded HY2 password", ps.matches_outbound(url_hy, url_ob))
+check("URL rejects altered HY2 password", not ps.matches_outbound(url_hy, dict(url_ob, password="demo%40key")))
 
 print("FAILURES:", failures)
 sys.exit(1 if failures else 0)

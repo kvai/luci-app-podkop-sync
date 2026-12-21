@@ -17,7 +17,7 @@
 ROOT="${PODKOP_SUB_ROOT:-}"
 # Версия плагина (показывается в LuCI). Должна совпадать с PKG_VERSION в
 # Makefile — за этим следит tests/test_sync.py.
-VERSION="1.3.0"
+VERSION="1.4.0"
 # Номер сборки: GitHub Actions подставляет сюда и в PKG_RELEASE порядковый номер
 # запуска, чтобы каждая сборка была «новее» предыдущей и opkg обновлял пакет
 # поверх без удаления. «dev» — файлы выложены вручную (dev-deploy.sh).
@@ -38,7 +38,7 @@ log() { logger -t podkop_sub -p "daemon.$1" "$2"; }
 json_escape() {
 	# экранирование строки для JSON
 	sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' \
-		-e ':a;N;$!ba;s/\n/\\n/g'
+		-e ':a' -e '$!N' -e '$!ba' -e 's/\n/\\n/g'
 }
 
 # число непустых строк файла (grep -c сам печатает 0, «|| echo 0» давало «0\n0»)
@@ -69,6 +69,7 @@ $1"; }
 
 load_cfg() {
 	config_load podkop_sub
+	config_get BINDINGS config url_bindings ""
 	config_get ENABLED      config enabled         "1"
 	config_get SECTION      config section         "main"
 	config_get VLESS        config vless            "1"
@@ -193,11 +194,112 @@ stable_signature() {
 	sed -e 's/#.*$//' -e '/^vless:/s/[?&]sni=[^&]*//' -e '/^vless:/s/[?&]sid=[^&]*//' "$1" | sort -u
 }
 
+# URL-привязка: секция:sha256(URL подписки):исходное_имя:sha256(proxy_string).
+# Имя в percent-encoding. В настройках нет второй копии URL или пароля.
+url_hash() {
+	printf '%s' "$1" | sha256sum | cut -d' ' -f1
+}
+
+url_target() {
+	local mode kind type
+	case "$1" in ''|*[!a-zA-Z0-9_]*|"$SECTION") return 1 ;; esac
+	config_get type "$1" TYPE
+	config_get mode "$1" proxy_config_type
+	config_get kind "$1" connection_type proxy
+	[ "$type" = section ] && [ "$mode" = url ] && [ "$kind" = proxy ]
+}
+
+# Только однозначные пары имя + подписка, действительно попавшие в MAIN.
+# Ручные ссылки никогда не становятся источниками.
+build_catalog() {
+	[ -s "$1" ] && [ -s "$2" ] || return 0
+	awk -F '\t' 'NR==FNR { source[NR]=$1; next }
+		$1>0 && length(source[$1])==64 {
+			name=$2; sub(/^[^#]*#/, "", name)
+			if (name !~ /^[A-Za-z0-9_.%~-]+$/) next
+			key=source[$1] ":" name
+			count[key]++; row[key]=key FS $0
+		}
+		END { for (k in row) if (count[k]==1) print row[k] }' "$1" "$2"
+}
+
+# Для таблицы после перезагрузки достаточно отпечатков подписок по порядку.
+save_sources() {
+	local dst="$MANAGED_DIR/$SECTION.sources"
+	cmp -s "$WORK/sources" "$dst" 2>/dev/null && return 0
+	(umask 077; cp "$WORK/sources" "$dst.tmp") && mv "$dst.tmp" "$dst"
+}
+
+plan_urls() {
+	local item sec rest key expected cur_url next_url reason digest
+	local updated=""
+	: > "$WORK/urls.new"
+	: > "$WORK/urls.old"
+	[ -n "$BINDINGS" ] || return 0
+	config_load podkop
+	case "$BINDINGS" in *[!a-zA-Z0-9_.%:~\ -]*) slvl=warn; summary="$summary · Ошибка формата привязок URL"; return ;; esac
+	for item in $BINDINGS; do
+		sec="${item%%:*}"; rest="${item#*:}"; key="${rest%:*}"; expected="${rest##*:}"
+		reason=""
+		if ! url_target "$sec"; then
+			reason="нет дополнительной секции URL"
+		elif [ "$(printf '%s\n' $BINDINGS | cut -d: -f1 | grep -cFx "$sec")" != 1 ]; then
+			reason="несколько привязок"
+		else
+			config_get cur_url "$sec" proxy_string
+			next_url=$(awk -F '\t' -v k="$key" '$1==k { print $3 }' "$WORK/catalog")
+			# BusyBox tr на OpenWrt может понимать [:cntrl:] как набор букв.
+			if [ "$(printf '%s' "$cur_url" | tr -d '\001-\037\177')" != "$cur_url" ]; then
+				reason="некорректная ссылка в секции"
+			elif [ -z "$next_url" ]; then
+				reason="нода отсутствует или имя неоднозначно"
+			elif [ "${#expected}" != 64 ] || [ "$(url_hash "$cur_url")" != "$expected" ]; then
+				reason="ссылка изменена вручную, подтвердите привязку заново"
+			elif [ "$cur_url" != "$next_url" ]; then
+				digest=$(url_hash "$next_url")
+				[ "${#digest}" = 64 ] || return 1
+				printf '%s\t%s\n' "$sec" "$cur_url" >> "$WORK/urls.old" || return 1
+				printf '%s\t%s\n' "$sec" "$next_url" >> "$WORK/urls.new" || return 1
+				item="$sec:$key:$digest"
+				url_changes=1
+			fi
+		fi
+		if [ -n "$reason" ]; then
+			slvl=warn; summary="$summary · URL $sec: $reason"
+		fi
+		updated="${updated:+$updated }$item"
+	done
+	next_bindings="$updated"
+}
+
+# Перед записью повторно сверяем значения, показанные при подтверждении.
+stage_urls() {
+	local sec value current
+	[ -s "$WORK/urls.new" ] || return 0
+	if [ "$1" = new ]; then
+		[ "$(uci -q get podkop_sub.config.url_bindings)" = "$BINDINGS" ] || return 1
+		config_load podkop
+		while IFS="$(printf '\t')" read -r sec value; do
+			url_target "$sec" || return 1
+			config_get current "$sec" proxy_string
+			[ "$current" = "$value" ] || return 1
+		done < "$WORK/urls.old"
+	fi
+	while IFS="$(printf '\t')" read -r sec value; do
+		if [ -n "$value" ]; then
+			uci -q set "podkop.$sec.proxy_string=$value" || return 1
+		else
+			uci -q delete "podkop.$sec.proxy_string" || return 1
+		fi
+	done < "$WORK/urls.$1"
+}
+
 # Записать список ссылок из файла в секцию podkop и закоммитить — одним commit.
 write_links() {
 	# $1 = секция, $2 = файл со ссылками,
 	# $3 = режим секции (proxy_config_type): пусто — не трогать, «-» — удалить опцию
 	local line werr=0
+	stage_urls "$4" || { uci -q revert podkop; return 1; }
 	case "$3" in
 		"") ;;
 		-) uci -q delete "podkop.$1.proxy_config_type" ;;
@@ -311,6 +413,7 @@ do_sync() {
 	(umask 077; mkdir "$WORK") || { log err "cannot create $WORK"; return 1; }
 	local links="$WORK/links.txt"
 	: > "$links"
+	: > "$WORK/sources"
 	local count=0 nosub=0 persub="" stuck=0 trnote="" mtr=0 deadn=0 newsni=0
 	local transports="$(supported_transports)"
 	# что сейчас записано в секции podkop (нужно и для закрепления, и для сравнения)
@@ -362,6 +465,7 @@ do_sync() {
 		for url in $URLS; do
 			[ -n "$url" ] || continue
 			i=$((i + 1))
+			url_hash "$url" >> "$WORK/sources"
 			local part="$WORK/sub_$i.txt"
 			case "$url" in
 				http://*|https://*) ;;
@@ -572,13 +676,20 @@ do_sync() {
 		return 1
 	fi
 
+	local url_changes=0 next_bindings=""
+	build_catalog "$WORK/sources" "$origins" > "$WORK/catalog"
+	if ! plan_urls; then
+		set_status "error" "Не удалось подготовить привязки URL. Конфиг не изменён." ""
+		return 1
+	fi
 	# Ничего не изменилось — podkop не трогаем вовсе (ни записи, ни перезапуска).
 	# При переключении режима запись и перезапуск нужны в любом случае.
-	if [ "$switch" = 0 ] && cmp -s "$cur" "$new"; then
+	if [ "$url_changes" = 0 ] && [ "$switch" = 0 ] && cmp -s "$cur" "$new"; then
 		# Реестр всё равно сверяем: нода могла «переехать» из внешних в поле ручных
 		# (список в podkop тот же, а владелец ноды сменился).
 		{ cmp -s "$ourlinks" "$mf" 2>/dev/null && cmp -s "$origins" "$(origins_file "$SECTION")" 2>/dev/null; } \
 			|| store_registry "$SECTION" "$ourlinks" "$origins"
+		save_sources || log warn "cannot save subscription fingerprints"
 		uci -q set podkop_sub.config.last_sub="$count"
 		uci -q set podkop_sub.config.last_manual="$((mcount + kept))"
 		# список тот же, что уже стоит и работает, — прежний отказ неактуален
@@ -616,7 +727,7 @@ do_sync() {
 	local rejected="$MANAGED_DIR/$SECTION.rejected"
 	[ -f "$rejected" ] && [ -n "$(find "$rejected" -mtime +7 2>/dev/null)" ] && rm -f "$rejected"
 	if [ -f "$rejected" ] && [ "$FORCE" != 1 ]; then
-		{ podkop_fingerprint; stable_signature "$new"; } > "$WORK/attempt.sig"
+		{ podkop_fingerprint; stable_signature "$new"; cat "$WORK/urls.new"; } > "$WORK/attempt.sig"
 		if cmp -s "$WORK/attempt.sig" "$rejected"; then
 			local rjnote="работает прежний список"
 			if podkop_should_run && podkop_stopped; then
@@ -643,9 +754,14 @@ do_sync() {
 	local checkhy=0 sensitive=0
 	grep -Eq '^(hy2|hysteria2)://' "$ourlinks" && checkhy=1
 	grep -Eq '^(hy2|hysteria2)://' "$cur" "$new" && sensitive=1
-	if [ "$checkhy" = 1 ] || [ "$switch" = 1 ] || { [ "$(links_signature "$cur")" != "$(links_signature "$new")" ] && podkop_should_run; }; then
+	if [ "$url_changes" = 1 ] || [ "$checkhy" = 1 ] || [ "$switch" = 1 ] || { [ "$(links_signature "$cur")" != "$(links_signature "$new")" ] && podkop_should_run; }; then
 		local drc=0
-		sh "$ROOT/usr/libexec/podkop_sub_dryrun" "$SECTION" "$new" "$WORK/dry.json" "$newmode" >/dev/null 2>&1 || drc=$?
+		sh "$ROOT/usr/libexec/podkop_sub_dryrun" "$SECTION" "$new" "$WORK/dry.json" "$newmode" "$WORK/urls.new" >/dev/null 2>&1 || drc=$?
+		if [ "$url_changes" = 1 ] && { [ "$drc" != 0 ] ||
+			! "$PYTHON" "$PARSER" --check-urls "$WORK/dry.json" "$WORK/urls.new" >/dev/null 2>&1; }; then
+			set_status "error" "Не удалось проверить конфигурацию Podkop с привязками URL. Изменения не применены. $summary" ""
+			return 1
+		fi
 		if [ "$checkhy" = 1 ] && { [ "$drc" != 0 ] ||
 			! "$PYTHON" "$PARSER" --section "$SECTION" --check-hy2 "$WORK/dry.json" "$new" >/dev/null 2>&1; }; then
 			set_status "error" "Не удалось проверить импорт Hysteria 2 в Podkop. Список НЕ изменён. $summary" ""
@@ -673,7 +789,7 @@ do_sync() {
 	# прежние реестр и источники сохраняем на случай отката
 	[ -f "$mf" ] && cp "$mf" "$WORK/registry.old"
 	[ -f "$(origins_file "$SECTION")" ] && cp "$(origins_file "$SECTION")" "$WORK/origins.old"
-	if ! write_links "$SECTION" "$new" "$newmode"; then
+	if ! write_links "$SECTION" "$new" "$newmode" new; then
 		trap 'exit 1' INT TERM
 		set_status "error" "Не удалось сохранить podkop (конфиг не изменён)" ""
 		log err "writing podkop config failed"
@@ -685,7 +801,7 @@ do_sync() {
 
 	# --- перезапуск podkop: только если он действительно нужен -------------
 	local rnote="" applied=1 modeback=0
-	if [ "$switch" = 0 ] && [ "$(links_signature "$cur")" = "$(links_signature "$new")" ]; then
+	if [ "$url_changes" = 0 ] && [ "$switch" = 0 ] && [ "$(links_signature "$cur")" = "$(links_signature "$new")" ]; then
 		rnote=" Изменились только имена или порядок — podkop не перезапускался."
 		log info "only names/order changed — no podkop reload"
 	elif ! "$ROOT/etc/init.d/podkop" enabled >/dev/null 2>&1; then
@@ -716,12 +832,12 @@ do_sync() {
 			slvl="error"; applied=0
 			local why
 			why=$(logread 2>/dev/null | sed -n "/$mark/,\$p" | sed -n 's/.*podkop: \[fatal\] //p' | head -n 1 | cut -c1-160)
-			[ "$sensitive" = 1 ] && why=""
+			{ [ "$sensitive" = 1 ] || [ "$url_changes" = 1 ]; } && why=""
 			[ -n "$why" ] && why=" Причина: $why"
 			log err "podkop did not come up with the new nodes — rolling back"
-			if [ "$(count_lines "$cur")" -eq 0 ] && [ "$switch" = 0 ]; then
+			if [ "$url_changes" = 0 ] && [ "$(count_lines "$cur")" -eq 0 ] && [ "$switch" = 0 ]; then
 				rnote=" Ноды записаны, но podkop не запустился, а вернуть нечего (прежний список был пуст) — проверьте: logread -e podkop.$why"
-			elif ! write_links "$SECTION" "$cur" "$backmode" && ! write_links "$SECTION" "$cur" "$backmode"; then
+			elif ! write_links "$SECTION" "$cur" "$backmode" old && ! write_links "$SECTION" "$cur" "$backmode" old; then
 				rnote=" Podkop не принял новые ноды, а вернуть прежний список не удалось (ошибка записи) — проверьте: logread -e podkop.$why"
 				log err "rollback failed: cannot write the previous list"
 			else
@@ -738,7 +854,7 @@ do_sync() {
 					else
 					# Прежний список поднялся, новый — нет: значит, дело именно в новых
 					# нодах. Только в этом случае запоминаем набор как отвергнутый.
-					mkdir -p "$MANAGED_DIR" && (umask 077; { podkop_fingerprint; stable_signature "$new"; } > "$rejected")
+					mkdir -p "$MANAGED_DIR" && (umask 077; { podkop_fingerprint; stable_signature "$new"; cat "$WORK/urls.new"; } > "$rejected")
 					rnote=" Podkop НЕ принял новые ноды — возвращён прежний список ($total), VPN работает на нём.$why"
 					log warn "rolled back to the previous $total nodes"
 					fi
@@ -764,6 +880,16 @@ do_sync() {
 
 	# счётчики для плиток — только если новый список действительно применён
 	if [ "$applied" = 1 ]; then
+		if [ "$url_changes" = 1 ]; then
+			if [ "$(uci -q get podkop_sub.config.url_bindings)" = "$BINDINGS" ] &&
+			   uci -q set "podkop_sub.config.url_bindings=$next_bindings"; then
+				summary="$summary · Обновлено URL: $(count_lines "$WORK/urls.new")"
+			else
+				summary="$summary · Привязки изменились, проверьте настройки URL"
+				[ "$slvl" = ok ] && slvl=warn
+			fi
+		fi
+		save_sources || log warn "cannot save subscription fingerprints"
 		uci -q set podkop_sub.config.last_sub="$count"
 		uci -q set podkop_sub.config.last_manual="$((mcount + kept))"
 	fi
@@ -974,7 +1100,17 @@ cmd_status() {
 	# Собираем ноды секции и считаем РЕАЛЬНОЕ количество (а не сохранённое
 	# last_count) — так счётчик всегда совпадает с таблицей.
 	# Разбор ссылки на имя/протокол/хост/порт делает main.js (decodeURIComponent).
-	local nodes_json="" cnt=0
+	local nodes_json="" cnt=0 keys="" targets="" bindings catalog
+	config_get bindings config url_bindings ""
+	catalog=$(build_catalog "$MANAGED_DIR/$SECTION.sources" "$(origins_file "$SECTION")")
+	status_target() {
+		local value digest
+		url_target "$1" || return 0
+		config_get value "$1" proxy_string
+		digest=$(url_hash "$value")
+		[ "${#digest}" = 64 ] || return 0
+		targets="${targets:+$targets,}\"$1\":\"$digest\""
+	}
 	status_add() {
 		# Пароль HY2 может совпадать с UUID VLESS. Для таблицы нужны
 		# только адрес, имя, транспорт и тип защиты.
@@ -996,12 +1132,18 @@ cmd_status() {
 			esac
 			case "$query" in *'&'*) query="${query#*&}" ;; *) break ;; esac
 		done
+		local key=""
+		if [ -n "$catalog" ]; then
+			key=$(printf '%s\n' "$1" "$catalog" | awk -F '\t' 'NR==1 {link=$0; next} $3==link {print $2 ":" $1; exit}')
+		fi
+		keys="${keys:+$keys,}\"$key\""
 		set -- "$scheme://hidden@$hp$params$name"
 		[ -n "$nodes_json" ] && nodes_json="$nodes_json,"
 		nodes_json="$nodes_json\"$(printf '%s' "$1" | json_escape)\""
 		cnt=$((cnt + 1))
 	}
 	config_load podkop
+	config_foreach status_target section
 	config_list_foreach "$SECTION" urltest_proxy_links status_add
 	# числа вставляются в JSON без кавычек — не даём мусору из конфига сломать ответ
 	case "$up"  in ''|*[!0-9]*) up=0 ;;  esac
@@ -1015,12 +1157,12 @@ cmd_status() {
 	podkop_installed || hasp="false"
 	# пока идёт синхронизация, podkop перезапускается — состояние покажем по её окончании
 	[ "$running" = "true" ] || route="$(route_state)"
-	printf '{"running":%s,"podkop":%s,"route":"%s","version":"%s","status":"%s","message":"%s","last_update":%s,"count":%s,"sub":%s,"manual":%s,"section":"%s","stats":"%s","nodes":[%s]}\n' \
+	printf '{"running":%s,"podkop":%s,"route":"%s","version":"%s","status":"%s","message":"%s","last_update":%s,"count":%s,"sub":%s,"manual":%s,"section":"%s","stats":"%s","nodes":[%s],"node_keys":[%s],"url_targets":{%s},"url_bindings":"%s"}\n' \
 		"$running" "$hasp" "$route" "$VERSION-$([ "$RELEASE" = dev ] && echo dev || echo "r$RELEASE")" \
 		"$(printf '%s' "$st" | json_escape)" \
 		"$(printf '%s' "$ms" | json_escape)" \
 		"${up:-0}" "$cnt" "${sub:-0}" "${man:-0}" "$(printf '%s' "$SECTION" | json_escape)" \
-		"$(printf '%s' "$stats" | json_escape)" "$nodes_json"
+		"$(printf '%s' "$stats" | json_escape)" "$nodes_json" "$keys" "$targets" "$(printf '%s' "$bindings" | json_escape)"
 }
 
 # ---------------------------------------------------------------------------

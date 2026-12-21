@@ -555,8 +555,7 @@ def keep_current_order(nodes, current_links):
     """Расставить ноды в том порядке, в каком они уже стоят в podkop.
 
     Некоторые панели при каждом скачивании перемешивают серверы. Без этого список
-    в podkop переписывался бы при каждой синхронизации, а нумерация одноимённых
-    нод (#1, #2) прыгала бы. Новая нода (или нода, у которой сменился адрес/ключ)
+    в podkop переписывался бы при каждой синхронизации. Новая нода (или нода, у которой сменился адрес/ключ)
     встаёт сразу после той, за которой она шла в подписке.
     """
     position = {}
@@ -680,7 +679,7 @@ def apply_sticky(nodes, current_links, health, section, assume_working=False,
 
 
 # --------------------------------------------------------------------------
-# Дедуп, нумерация, генерация ссылок
+# Дедуп, генерация ссылок
 # --------------------------------------------------------------------------
 
 def render_links(nodes, deduplicate=True, origins=None, stats=None):
@@ -713,17 +712,9 @@ def render_links(nodes, deduplicate=True, origins=None, stats=None):
                     best[sig] = node
         nodes = [best[sig] for sig in order]
 
-    counts = defaultdict(int)
-    for node in nodes:
-        counts[node["raw_remark"]] += 1
-
-    idx = defaultdict(int)
     links = []
     for node in nodes:
         name = node["raw_remark"]
-        idx[name] += 1
-        if counts[name] > 1:
-            name = "%s #%d" % (name, idx[name])
         query = build_query(node["params"])
         frag = encode_fragment(name)
         scheme = node.get("protocol", "vless")
@@ -747,22 +738,33 @@ def render_links(nodes, deduplicate=True, origins=None, stats=None):
 
 # --------------------------------------------------------------------------
 
-def check_hy2_config(path, links, section):
-    """Проверить фактический импорт по тегам URLTest, включая декодирование пароля."""
+def matches_outbound(link, ob):
+    node = node_from_uri(link)
+    if not node or ob["server"] != node["address"] or int(ob["server_port"]) != int(node["port"]):
+        return False
+    if node.get("protocol") != "hy2":
+        return ob["type"] == "vless" and ob["uuid"] == node["uuid"]
+    tls = ob["tls"]
+    return (ob["type"] == "hysteria2" and ob["password"] == node["password"]
+            and tls["enabled"] is True and not tls.get("insecure")
+            and tls["server_name"] == node["params"]["sni"] and tls["alpn"] == ["h3"])
+
+
+def check_import(path, links, section=None):
+    """В URLTest проверяем HY2 по позиции, в обычных URL — каждую замену по секции."""
     try:
         with open(path, encoding="utf-8") as f:
             out = {o.get("tag"): o for o in json.load(f)["outbounds"]}
         with open(links, encoding="utf-8") as f:
             for i, line in enumerate(f, 1):
-                if not line.startswith(("hy2://", "hysteria2://")):
-                    continue
-                node = node_from_uri(line)
-                ob = out["%s-%d-out" % (section, i)]
-                tls = ob["tls"]
-                if (not node or ob["type"] != "hysteria2" or ob["server"] != node["address"]
-                        or ob["server_port"] != node["port"] or ob["password"] != node["password"]
-                        or tls["enabled"] is not True or tls.get("insecure")
-                        or tls["server_name"] != node["params"]["sni"] or tls["alpn"] != ["h3"]):
+                if section is None:
+                    target, line = line.split("\t", 1)
+                    tag = target + "-out"
+                else:
+                    if not line.startswith(("hy2://", "hysteria2://")):
+                        continue
+                    tag = "%s-%d-out" % (section, i)
+                if not matches_outbound(line, out[tag]):
                     return False
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
@@ -808,15 +810,18 @@ def main():
     ap.add_argument("--hy2", action="store_true", help="Включить Hysteria 2 (TLS, h3)")
     ap.add_argument("--no-vless", action="store_true", help="Не импортировать VLESS из подписок")
     ap.add_argument("--stats", metavar="FILE", help="Сохранить счётчики импорта в JSON")
+    ap.add_argument("--check-urls", nargs=2, metavar=("CONFIG", "URLS"))
     ap.add_argument("--check-hy2", nargs=2, metavar=("CONFIG", "LINKS"))
     ap.add_argument("--order", help="Сохранить порядок без закрепления SNI")
     args = ap.parse_args()
     stats = ImportStats()
+    if args.check_urls:
+        return 0 if check_import(*args.check_urls) else 1
     if args.check_hy2:
-        return 0 if check_hy2_config(*args.check_hy2, args.section) else 1
+        return 0 if check_import(*args.check_hy2, args.section) else 1
 
     # Каждый источник (файл) детектится и парсится отдельно — форматы могут
-    # различаться (base64 / JSON / plain). Дедуп и нумерация — глобально.
+    # различаться (base64 / JSON / plain). Дедуп общий для всех подписок.
     nodes = []
     try:
         if args.files:

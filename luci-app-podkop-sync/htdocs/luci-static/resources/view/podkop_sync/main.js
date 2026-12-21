@@ -221,10 +221,102 @@ function renderStatusInner(st) {
 	];
 }
 
-function renderNodesPanel(nodes) {
+/* Сервис отдаёт только отпечатки подписок и сохранённых URL.
+   Привязка не зависит от позиции подписки в списке. */
+function urlControls(st, save) {
+	var targets = st.url_targets || {}, sections = Object.keys(targets);
+	var bound = Object.create(null);
+	String(st.url_bindings || '').split(' ').forEach(function(item) {
+		var parts = item.split(':');
+		if (parts.length === 4)
+			bound[parts[0]] = { key: parts[1] + ':' + parts[2], hash: parts[3] };
+	});
+
+	function label(key) {
+		var name = key.split(':')[1];
+		try { return decodeURIComponent(name); } catch (e) { return name; }
+	}
+
+	function change(sec, key) {
+		var next = Object.keys(bound).filter(function(s) { return s !== sec; }).map(function(s) {
+			return s + ':' + bound[s].key + ':' + bound[s].hash;
+		});
+		if (key) next.push(sec + ':' + key + ':' + targets[sec]);
+		ui.hideModal();
+		return save(next.join(' '));
+	}
+
+	function button(text, click, primary) {
+		return E('button', { 'type': 'button', 'class': 'btn cbi-button' + (primary ? ' cbi-button-apply' : ''),
+			'click': click }, [ text ]);
+	}
+
+	function confirmChange(sec, key) {
+		var msg = key
+			? _('Заменить текущую ссылку в секции «%s» на «%s» и обновлять её вместе с основной секцией?').format(sec, label(key))
+			: _('Отключить автообновление секции «%s»? Текущая ссылка останется в Podkop.').format(sec);
+		ui.showModal(_('Привязка URL'), [
+			E('p', {}, [ msg ]),
+			E('p', {}, [ _('Настройки страницы будут сохранены, затем запустится синхронизация.') ]),
+			E('div', { 'class': 'right' }, [
+				button(_('Отмена'), function() { ui.hideModal(); }),
+				button(key ? _('Назначить и обновить') : _('Отвязать'), function() { return change(sec, key); }, true)
+			])
+		]);
+	}
+
+	function choose(key, source) {
+		var rows = sections.map(function(sec) {
+			var b = bound[sec], current = b && b.key === key && b.hash === targets[sec];
+			return E('div', { 'class': 'pks-bar' }, [
+				E('strong', {}, [ sec ]),
+				E('span', {}, [ b ? label(b.key) : _('Без привязки') ]),
+				button(current ? _('Отвязать') : _('Назначить'), function() {
+					confirmChange(sec, current ? null : key);
+				})
+			]);
+		});
+		rows.push(button(_('Закрыть'), function() { ui.hideModal(); }));
+		ui.showModal(_('Подписка %s · %s').format(source, label(key)), rows);
+	}
+
+	return {
+		visible: sections.length > 0,
+		cell: function(i) {
+			var id = (st.node_keys || [])[i];
+			if (!id) return E('span', { 'title': _('Ручная нода или неоднозначное имя') }, [ '—' ]);
+			var source = id.split(':')[0], key = id.slice(source.length + 1);
+			var assigned = sections.filter(function(s) { return bound[s] && bound[s].key === key; });
+			return E('div', { 'class': 'pks-bar' }, [
+				E('small', {}, [ _('Подписка %s').format(source) ]),
+				button(assigned.join(', ') || _('Назначить'), function() { choose(key, source); })
+			]);
+		},
+		summary: function() {
+			var rows = Object.keys(bound).map(function(sec) {
+				var b = bound[sec], note = '';
+				if (!targets[sec]) note = _('Секция URL недоступна');
+				else if (targets[sec] !== b.hash) note = _('Ссылка изменена. Для замены назначьте ноду снова.');
+				else if (!(st.node_keys || []).some(function(id) { return id.slice(id.indexOf(':') + 1) === b.key; }))
+					note = _('Нет однозначного совпадения');
+				return E('div', { 'class': 'pks-bar' }, [
+					E('strong', {}, [ sec + ' ← ' + label(b.key) ]),
+					E('span', {}, [ note ]),
+					button(_('Отвязать'), function() { confirmChange(sec, null); })
+				]);
+			});
+			if (sections.length && !(st.node_keys || []).some(Boolean))
+				rows.push(E('small', {}, [ _('Для назначения нужна нода с уникальным именем в подписке. После установки обновите подписки.') ]));
+			return E('div', {}, rows);
+		}
+	};
+}
+
+function renderNodesPanel(st, save) {
+	var nodes = st.nodes, urls = urlControls(st, save);
 	nodes = Array.isArray(nodes) ? nodes : [];
 	var tbody = E('tbody', {}), hy2Count = 0;
-	nodes.forEach(function(link) {
+	nodes.forEach(function(link, i) {
 		var n = parseNode(link);
 		if (!n) return;
 		if (n.proto === 'Hysteria 2') hy2Count++;
@@ -233,7 +325,8 @@ function renderNodesPanel(nodes) {
 			E('td', {}, [ E('span', { 'class': 'pks-dot', 'style': 'background:#3fb950' }), n.name ]),
 			E('td', {}, [ E('span', { 'class': 'pks-chip' }, [ proto + ' · ' + String(n.net).toUpperCase() ]) ]),
 			E('td', { 'class': 'pks-mono' }, [ String(n.host) ]),
-			E('td', { 'class': 'pks-mono pks-r' }, [ String(n.port) ])
+			E('td', { 'class': 'pks-mono pks-r' }, [ String(n.port) ]),
+			urls.visible ? E('td', {}, [ urls.cell(i) ]) : ''
 		]));
 	});
 
@@ -271,7 +364,8 @@ function renderNodesPanel(nodes) {
 					E('th', {}, _('Название')),
 					E('th', {}, _('Протокол')),
 					E('th', {}, _('Хост / IP')),
-					E('th', { 'class': 'pks-r' }, _('Порт'))
+					E('th', { 'class': 'pks-r' }, _('Порт')),
+					urls.visible ? E('th', {}, _('Секции URL')) : ''
 				])),
 				tbody
 			]))
@@ -281,6 +375,7 @@ function renderNodesPanel(nodes) {
 		E('div', { 'class': 'pks-bar' }, [
 			E('span', { 'class': 't' }, _('Активные ноды')), cntPill, hy2Count ? hy2Filter : '', filter
 		]),
+		urls.summary(),
 		body
 	]);
 }
@@ -557,7 +652,13 @@ return view.extend({
 
 		/* ---- статус + кнопка + таблица (вне формы) ---- */
 		var statusBox = E('div', { 'id': 'podkop-status' }, renderStatusInner(status));
-		var nodesBox = renderNodesPanel(status.nodes);
+		var page = this;
+		function saveBindings(value) {
+			if (value) uci.set('podkop_sub', 'config', 'url_bindings', value);
+			else uci.unset('podkop_sub', 'config', 'url_bindings');
+			return onSyncNow.call(page);
+		}
+		var nodesBox = renderNodesPanel(status, saveBindings);
 
 		var CANCELLED = {};
 		function onSyncNow() {
@@ -612,7 +713,7 @@ return view.extend({
 				res = res || {};
 
 				dom.content(statusBox, renderStatusInner(res));
-				var newNodes = renderNodesPanel(res.nodes);
+				var newNodes = renderNodesPanel(res, saveBindings);
 				var old = document.getElementById('podkop-nodes-panel');
 				if (old && old.parentNode) old.parentNode.replaceChild(newNodes, old);
 

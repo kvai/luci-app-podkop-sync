@@ -40,7 +40,9 @@ def split(spec):
     key, eq, val = spec.partition("=")
     parts = key.split(".")
     return parts, (val if eq else None)
-if cmd in ("get", "_list"):
+if cmd == "_sections":
+    print(" ".join(k for k, v in st[rest[0]].items() if v.get(".type") == rest[1]))
+elif cmd in ("get", "_list"):
     parts, _ = split(rest[0])
     try:
         v = st[parts[0]][parts[1]]
@@ -87,6 +89,10 @@ config_get() {
 	fi
 	[ -n "$__v" ] || __v="$4"
 	eval "$1=\"\$__v\""
+}
+config_foreach() {
+	local __sec
+	for __sec in $(uci _sections "$__PKG" "$2"); do "$1" "$__sec"; done
 }
 config_list_foreach() {
 	local __f="$PODKOP_SUB_ROOT/tmp/.cfl.$$" __l
@@ -974,6 +980,121 @@ class ChosenSniTests(SyncEnv):
         self.assertFalse(any("sample_" in l and "two" in l for l in self.log("curl.log")))
 
 
+class UrlBindingTests(SyncEnv):
+    def setUp(self):
+        super().setUp()
+        self._script(os.path.join(self.root, "usr/libexec/podkop_sub_dryrun"), r"""#!/bin/sh
+[ -f "$STUB/preflight_on" ] || exit 3
+if [ ! -f "$STUB/allow_bad" ] && grep -q BADNODE "$2"; then exit 1; fi
+exec python3 - "$3" "$5" <<'PYTHON'
+import json, os, sys
+from urllib.parse import urlsplit, unquote
+out = []
+for row in open(sys.argv[2]):
+    sec, link = row.strip().split("\t")
+    u = urlsplit(link)
+    out.append(dict(tag=sec + "-out", type=u.scheme, server=u.hostname, server_port=u.port,
+                    uuid="wrong" if os.path.exists(os.environ["STUB"] + "/wrong") else unquote(u.username)))
+json.dump(dict(outbounds=out), open(sys.argv[1], "w"))
+PYTHON
+""")
+        self.flag("preflight_on")
+        d = self.read_db()
+        d["podkop"]["tv"] = {".type": "section", "connection_type": "proxy",
+                             "proxy_config_type": "url", "proxy_string": N2}
+        self.write_db(d)
+        self.assertEqual(self.sync(), 0)
+        self.bind()
+
+    def info(self):
+        return json.loads(self.run_svc("status").stdout)
+
+    def bind(self):
+        st = self.info()
+        key = st["node_keys"][0].split(":", 1)[1]
+        self.set_opt("podkop_sub", "config", "url_bindings", "tv:" + key + ":" + st["url_targets"]["tv"])
+
+    def tv(self):
+        return self.read_db()["podkop"]["tv"]["proxy_string"]
+
+    def test_url_only_then_together(self):
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.tv(), N1)
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual((self.reloads(), self.podkop_commits()), (2, 2))
+        changed = N1.replace(":443", ":8443").split("&sni=")[0] + "&sni=new.example.net&type=tcp#" + N1.split("#")[1]
+        self.sub("one", changed)
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual((self.tv(), self.links()), (changed, [changed]))
+        self.assertEqual((self.reloads(), self.podkop_commits()), (3, 3))
+        self.assertNotIn("PBK_ONE", str(self.info()))
+
+    def test_manual_edit_and_detach(self):
+        self.set_opt("podkop", "tv", "proxy_string", "manual")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual((self.tv(), self.status()[0]), ("manual", "warn"))
+        self.bind()
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.tv(), N1)
+        self.set_opt("podkop_sub", "config", "url_bindings", "")
+        self.sub("one", N1.replace(":443", ":9443"))
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.tv(), N1)
+
+    def test_missing_and_ambiguous(self):
+        self.sub("one", N2)
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual((self.tv(), self.status()[0]), (N2, "warn"))
+        self.sub("one", N1 + "\n" + N1.replace(":443", ":9443"))
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual((self.tv(), self.status()[0]), (N2, "warn"))
+        self.assertEqual(self.info()["node_keys"], ["", ""])
+
+    def test_same_name_reordered_subscriptions(self):
+        self.sub("two", N1.replace(":443", ":9443"))
+        self.set_opt("podkop_sub", "config", "url", ["https://example.net/two", self.read_db()["podkop_sub"]["config"]["url"][0]])
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.tv(), N1)
+        self.assertEqual(len(set(self.info()["node_keys"])), 3)
+
+    def test_multiple_targets_stopped(self):
+        d = self.read_db()
+        d["podkop"]["work"] = dict(d["podkop"]["tv"])
+        c = d["podkop_sub"]["config"]
+        c["url_bindings"] += " " + c["url_bindings"].replace("tv:", "work:")
+        self.write_db(d)
+        self.flag("no_singbox")
+        self.set_opt("dhcp", "@dnsmasq[0]", "server", ["192.0.2.53"])
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.read_db()["podkop"]["work"]["proxy_string"], N1)
+        self.assertEqual((self.tv(), self.reloads(), self.podkop_commits()), (N1, 1, 2))
+
+    def test_wrong_mode(self):
+        self.set_opt("podkop", "tv", "proxy_config_type", "urltest")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual((self.tv(), self.status()[0]), (N2, "warn"))
+        self.assertEqual(self.info()["url_targets"], {})
+
+    def test_fail_closed_and_rollback(self):
+        self.flag("preflight_on", False)
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual((self.tv(), self.reloads()), (N2, 1))
+        self.flag("preflight_on")
+        self.sub("one", N1 + "\n" + BAD_NODE)
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual((self.tv(), self.reloads()), (N2, 1))
+        self.flag("allow_bad")
+        self.flag("wrong")
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual((self.tv(), self.reloads()), (N2, 1))
+        self.flag("wrong", False)
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual((self.tv(), self.links(), self.reloads()), (N2, [N1, N2], 3))
+        self.sub("one", N1)
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.tv(), N1)
+
+
 class VersionTests(SyncEnv):
     def test_version_matches_makefile_and_is_reported(self):
         with open(os.path.join(HERE, "..", "luci-app-podkop-sync", "Makefile"), encoding="utf-8") as f:
@@ -1440,7 +1561,7 @@ class Hy2Tests(SyncEnv):
 exec python3 - "$@" <<'PY'
 import json, os, sys
 from urllib.parse import urlsplit, unquote
-section, links, path, mode = sys.argv[1:]
+section, links, path, mode = sys.argv[1:5]
 def flag(name):
     return os.path.exists(os.path.join(os.environ['STUB'], name))
 if flag('old'):

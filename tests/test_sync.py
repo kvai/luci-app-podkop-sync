@@ -40,7 +40,13 @@ def split(spec):
     key, eq, val = spec.partition("=")
     parts = key.split(".")
     return parts, (val if eq else None)
-if cmd == "_sections":
+if cmd == "changes":
+    if st.get(rest[0]) != load(DB).get(rest[0]): print("pending")
+elif cmd == "show":
+    parts, _ = split(rest[0])
+    try: print(json.dumps(st[parts[0]][parts[1]], sort_keys=True))
+    except KeyError: sys.exit(1)
+elif cmd == "_sections":
     print(" ".join(k for k, v in st[rest[0]].items() if v.get(".type") == rest[1]))
 elif cmd in ("get", "_list"):
     parts, _ = split(rest[0])
@@ -66,7 +72,9 @@ elif cmd in ("set", "add_list"):
     save(ST, st)
 elif cmd == "delete":
     parts, _ = split(rest[0])
-    try: del st[parts[0]][parts[1]][parts[2]]
+    try:
+        if len(parts) == 2: del st[parts[0]][parts[1]]
+        else: del st[parts[0]][parts[1]][parts[2]]
     except KeyError: sys.exit(1)
     save(ST, st)
 elif cmd == "commit":
@@ -1016,6 +1024,72 @@ PYTHON
 
     def tv(self):
         return self.read_db()["podkop"]["tv"]["proxy_string"]
+
+    def assign(self, action, dest, st=None, index=0):
+        st = st or self.info()
+        result = self.run_svc("assign", action, dest, st["node_keys"][index].split(":", 1)[1],
+                              st["url_targets"].get(dest, ""), st["url_revision"])
+        return result.stdout.strip()
+
+    def test_create_without_fetch_and_detach(self):
+        before = self.log("curl.log")
+        self.flag("net_down")
+        self.assertEqual(self.assign("create", "Video"), "created")
+        self.assertEqual(self.read_db()["podkop"]["Video"], {
+            ".type": "section", "connection_type": "proxy", "proxy_config_type": "url", "proxy_string": N1})
+        st = self.info()
+        self.assertIn("Video:", st["url_bindings"])
+        self.assertEqual(self.assign("detach", "Video", st), "detached")
+        self.assertEqual(self.read_db()["podkop"]["Video"]["proxy_string"], N1)
+        self.assertNotIn("Video:", self.info()["url_bindings"])
+        self.assertEqual(self.log("curl.log"), before)
+        self.assertEqual((self.tv(), self.reloads()), (N2, 2))
+
+    def test_copy_and_adopt(self):
+        self.assertEqual(self.assign("copy", "Video"), "copied")
+        st = self.info()
+        self.assertEqual(st["url_matches"]["Video"], "exact:" + st["node_keys"][0].split(":", 1)[1])
+        self.assertNotIn("Video:", st["url_bindings"])
+        self.assertEqual(self.assign("bind", "Video", st), "bound")
+        self.assertEqual((self.reloads(), self.podkop_commits()), (2, 2))
+        self.assertIn("Video:", self.info()["url_bindings"])
+
+    def test_name_is_only_a_suggestion(self):
+        self.assertEqual(self.assign("detach", "tv"), "detached")
+        old = N1.replace(":443", ":8443").split("#")[0] + "#Один"
+        self.set_opt("podkop", "tv", "proxy_string", old)
+        st = self.info()
+        self.assertTrue(st["url_matches"]["tv"].startswith("name:"))
+        self.set_opt("podkop", "tv", "proxy_string", N2)
+        self.assertEqual(self.assign("bind", "tv", st), "stale")
+        self.assertEqual(self.tv(), N2)
+        self.assertEqual(self.assign("bind", "tv"), "bound")
+        self.assertEqual(self.tv(), N1)
+
+    def test_create_guards(self):
+        st = self.info()
+        before = self.read_db()
+        for name in ("main", "tv", "bad.name", "a;echo", "a"*33, ""):
+            self.assertIn(self.assign("create", name, st), ("invalid", "exists"))
+        self.flag("wrong")
+        self.assertEqual(self.assign("create", "Video", st), "preflight")
+        self.assertEqual(before, self.read_db())
+        self.set_opt("podkop", "main", "urltest_proxy_links", [N2])
+        self.assertEqual(self.assign("create", "Video", st), "missing")
+        self.assertNotIn("Video", self.read_db()["podkop"])
+
+    def test_create_rollback_and_stopped(self):
+        self._script(os.path.join(self.stub, "bin", "podkop"), """#!/bin/sh
+echo "$1" >> "$STUB/podkop.log"
+if uci -q get podkop.Video >/dev/null; then exit 1; fi
+exit 0
+""")
+        before = self.read_db()
+        self.assertEqual(self.assign("create", "Video"), "rollback")
+        self.assertEqual(self.read_db(), before)
+        self.flag("podkop_disabled")
+        self.assertEqual(self.assign("create", "Video"), "created")
+        self.assertEqual(self.reloads(), 3)
 
     def test_url_only_then_together(self):
         self.assertEqual(self.sync(), 0)

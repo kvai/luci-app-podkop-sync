@@ -9,7 +9,7 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.podkop_sub": [ "sync", "update_cron", "update" ]
+				"luci.podkop_sub": [ "assign", "assign_status", "sync", "update_cron", "update" ]
 			},
 			"uci": [ "podkop_sub" ]
 		}

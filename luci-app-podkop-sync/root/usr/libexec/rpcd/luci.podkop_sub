@@ -10,10 +10,43 @@ case "$1" in
 		# объявляем методы (конфиг читается из UCI). У sync необязательный urltest:
 		# человек согласился перевести целевую секцию podkop в режим URLTest.
 		# check_update/update/update_status — обновление самого плагина из GitHub Release.
-		echo '{ "sync": { "urltest": false }, "status": {}, "update_cron": {}, "cron_status": {}, "check_update": {}, "update": {}, "update_status": {} }'
+		echo '{ "assign": { "action": "", "dest": "", "key": "", "expected": "", "revision": "" }, "assign_status": { "ticket": "" }, "sync": { "urltest": false }, "status": {}, "update_cron": {}, "cron_status": {}, "check_update": {}, "update": {}, "update_status": {} }'
 		;;
 	call)
 		case "$2" in
+			assign)
+				# Перезапуск может занять дольше таймаута LuCI. Результат
+				# адресован только этому запросу и не содержит ссылок.
+				read -r input
+				. /usr/share/libubox/jshn.sh
+				json_load "$input" >/dev/null 2>&1 || { echo '{}'; exit 1; }
+				json_get_vars action dest key expected revision
+				umask 077
+				job=$(mktemp -d "$ROOT/tmp/pks-url.XXXXXX") || { echo '{}'; exit 1; }
+				(
+					"$SVC" assign "$action" "$dest" "$key" "$expected" "$revision" > "$job/tmp"
+					mv "$job/tmp" "$job/result"
+				) </dev/null >/dev/null 2>&1 &
+				printf '{"ticket":"%s"}\n' "${job##*.}"
+				;;
+			assign_status)
+				read -r input
+				. /usr/share/libubox/jshn.sh
+				json_load "$input" >/dev/null 2>&1 && json_get_var ticket ticket
+				case "$ticket" in ''|*[!a-zA-Z0-9]*) echo '{}'; exit 1 ;; esac
+				job="$ROOT/tmp/pks-url.$ticket"
+				if [ -f "$job/result" ]; then
+					result=$(cat "$job/result")
+					case "$result" in ''|*[!a-z]*) result=failed ;; esac
+					printf '{"result":"%s"}\n' "$result"
+					rm -f "$job/result"
+					rmdir "$job" 2>/dev/null
+				elif [ -d "$job" ]; then
+					echo '{"running":true}'
+				else
+					echo '{"result":"expired"}'
+				fi
+				;;
 			sync)
 				# Синхронизация идёт отдельным процессом: с проверкой конфига, перезапуском
 				# podkop и возможным откатом она длится до минуты — дольше, чем веб-интерфейс

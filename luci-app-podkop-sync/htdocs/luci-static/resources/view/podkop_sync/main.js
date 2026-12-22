@@ -10,6 +10,9 @@
 /* ubus-методы провайдера luci.podkop_sub */
 /* urltest: человек согласился перевести целевую секцию podkop в режим URLTest */
 var callSync = rpc.declare({ object: 'luci.podkop_sub', method: 'sync', params: [ 'urltest' ] });
+var callAssign = rpc.declare({ object: 'luci.podkop_sub', method: 'assign',
+	params: [ 'action', 'dest', 'key', 'expected', 'revision' ] });
+var callAssignStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'assign_status', params: [ 'ticket' ] });
 var callStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'status' });
 var callCronStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'cron_status' });
 /* обновление самого плагина из GitHub Release */
@@ -221,11 +224,10 @@ function renderStatusInner(st) {
 	];
 }
 
-/* Сервис отдаёт только отпечатки подписок и сохранённых URL.
-   Привязка не зависит от позиции подписки в списке. */
+/* Назначение работает с сохранённой нодой. Полная ссылка остаётся на роутере. */
 function urlControls(st, save) {
 	var targets = st.url_targets || {}, sections = Object.keys(targets);
-	var bound = Object.create(null);
+	var matches = st.url_matches || {}, bound = Object.create(null);
 	String(st.url_bindings || '').split(' ').forEach(function(item) {
 		var parts = item.split(':');
 		if (parts.length === 4)
@@ -237,51 +239,90 @@ function urlControls(st, save) {
 		try { return decodeURIComponent(name); } catch (e) { return name; }
 	}
 
-	function change(sec, key) {
-		var next = Object.keys(bound).filter(function(s) { return s !== sec; }).map(function(s) {
-			return s + ':' + bound[s].key + ':' + bound[s].hash;
-		});
-		if (key) next.push(sec + ':' + key + ':' + targets[sec]);
-		ui.hideModal();
-		return save(next.join(' '));
-	}
-
 	function button(text, click, primary) {
 		return E('button', { 'type': 'button', 'class': 'btn cbi-button' + (primary ? ' cbi-button-apply' : ''),
 			'click': click }, [ text ]);
 	}
 
+	function change(action, sec, key) {
+		ui.hideModal();
+		return save(action, sec, key || '', targets[sec] || '', st.url_revision);
+	}
+
 	function confirmChange(sec, key) {
-		var msg = key
-			? _('Заменить текущую ссылку в секции «%s» на «%s» и обновлять её вместе с основной секцией?').format(sec, label(key))
-			: _('Отключить автообновление секции «%s»? Текущая ссылка останется в Podkop.').format(sec);
+		var exact = key && matches[sec] === 'exact:' + key;
+		var msg = !key ? _('Отключить автообновление секции «%s»? Ссылка останется в Podkop.').format(sec)
+			: exact ? _('Ссылка в секции «%s» уже совпадает. Включить автообновление для «%s»?').format(sec, label(key))
+			: _('Заменить текущую ссылку в секции «%s» на «%s» и включить автообновление?').format(sec, label(key));
 		ui.showModal(_('Привязка URL'), [
 			E('p', {}, [ msg ]),
-			E('p', {}, [ _('Настройки страницы будут сохранены, затем запустится синхронизация.') ]),
+			key && !exact ? E('p', {}, [ _('Будет использована ссылка из активных нод. Podkop может перезапуститься.') ]) : '',
 			E('div', { 'class': 'right' }, [
 				button(_('Отмена'), function() { ui.hideModal(); }),
-				button(key ? _('Назначить и обновить') : _('Отвязать'), function() { return change(sec, key); }, true)
+				button(!key ? _('Отвязать') : exact ? _('Включить автообновление') : _('Заменить и привязать'),
+					function() { return change(key ? 'bind' : 'detach', sec, key); }, true)
 			])
 		]);
 	}
 
+	function createSection(key, source) {
+		var name = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'maxlength': 32,
+			'placeholder': 'Video', 'aria-label': _('Имя секции') });
+		var auto = E('input', { 'type': 'checkbox', 'checked': 'checked' });
+		var error = E('div', { 'role': 'alert', 'class': 'error' });
+		var submit = button(_('Создать и назначить'), function() {
+			var sec = name.value.trim();
+			if (!/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(sec)) {
+				error.textContent = _('Начните с латинской буквы. Допустимы буквы, цифры и знак подчёркивания.');
+				return;
+			}
+			if (sec === st.section || Object.prototype.hasOwnProperty.call(targets, sec) || bound[sec]) {
+				error.textContent = _('Имя уже занято. Выберите другое.');
+				return;
+			}
+			return change(auto.checked ? 'create' : 'copy', sec, key);
+		}, true);
+		auto.addEventListener('change', function() {
+			submit.textContent = auto.checked ? _('Создать и назначить') : _('Создать без привязки');
+		});
+		ui.showModal(_('Новая секция Podkop'), [
+			E('p', {}, [ _('Прокси · URL · Подписка %s · %s').format(source, label(key)) ]),
+			E('label', {}, [ _('Имя секции'), ' ', name ]),
+			E('p', { 'class': 'pks-cap' }, [ _('До 32 символов. Латинские буквы, цифры и знак подчёркивания.') ]),
+			E('label', {}, [ auto, ' ', _('Обновлять ссылку вместе с основной секцией') ]),
+			E('p', {}, [ _('Секция будет создана без правил. Домены и IP-адреса добавьте в Podkop. Служба может перезапуститься.') ]),
+			error,
+			E('div', { 'class': 'right' }, [
+				button(_('Назад'), function() { choose(key, source); }), submit
+			])
+		]);
+		name.focus();
+	}
+
 	function choose(key, source) {
-		var rows = sections.map(function(sec) {
+		var rows = [ E('p', {}, [ _('Подписка %s · %s').format(source, label(key)) ]) ];
+		sections.forEach(function(sec) {
 			var b = bound[sec], current = b && b.key === key && b.hash === targets[sec];
-			return E('div', { 'class': 'pks-bar' }, [
-				E('strong', {}, [ sec ]),
-				E('span', {}, [ b ? label(b.key) : _('Без привязки') ]),
-				button(current ? _('Отвязать') : _('Назначить'), function() {
+			var exact = matches[sec] === 'exact:' + key;
+			var note = b ? label(b.key) : _('Ручная ссылка');
+			if (b && b.hash !== targets[sec]) note = _('Изменена вручную');
+			if (!b && exact) note = _('Ссылка совпадает');
+			if (!b && matches[sec] === 'name:' + key) note = _('Совпадает имя, ссылка отличается');
+			rows.push(E('div', { 'class': 'pks-bar' }, [
+				E('strong', {}, [ sec ]), E('span', {}, [ note ]),
+				button(current ? _('Отвязать') : exact ? _('Привязать') : _('Назначить'), function() {
 					confirmChange(sec, current ? null : key);
 				})
-			]);
+			]));
 		});
-		rows.push(button(_('Закрыть'), function() { ui.hideModal(); }));
-		ui.showModal(_('Подписка %s · %s').format(source, label(key)), rows);
+		rows.push(E('div', { 'class': 'pks-bar' }, [
+			button(_('＋ Создать новую секцию'), function() { createSection(key, source); }, true),
+			button(_('Закрыть'), function() { ui.hideModal(); })
+		]));
+		ui.showModal(_('Секции URL'), rows);
 	}
 
 	return {
-		visible: sections.length > 0,
 		cell: function(i) {
 			var id = (st.node_keys || [])[i];
 			if (!id) return E('span', { 'title': _('Ручная нода или неоднозначное имя') }, [ '—' ]);
@@ -293,20 +334,31 @@ function urlControls(st, save) {
 			]);
 		},
 		summary: function() {
+			var active = (st.node_keys || []).map(function(id) { return id.slice(id.indexOf(':') + 1); });
 			var rows = Object.keys(bound).map(function(sec) {
 				var b = bound[sec], note = '';
 				if (!targets[sec]) note = _('Секция URL недоступна');
 				else if (targets[sec] !== b.hash) note = _('Ссылка изменена. Для замены назначьте ноду снова.');
-				else if (!(st.node_keys || []).some(function(id) { return id.slice(id.indexOf(':') + 1) === b.key; }))
-					note = _('Нет однозначного совпадения');
+				else if (active.indexOf(b.key) < 0) note = _('Нет однозначного совпадения');
 				return E('div', { 'class': 'pks-bar' }, [
 					E('strong', {}, [ sec + ' ← ' + label(b.key) ]),
 					E('span', {}, [ note ]),
 					button(_('Отвязать'), function() { confirmChange(sec, null); })
 				]);
 			});
-			if (sections.length && !(st.node_keys || []).some(Boolean))
-				rows.push(E('small', {}, [ _('Для назначения нужна нода с уникальным именем в подписке. После установки обновите подписки.') ]));
+			sections.forEach(function(sec) {
+				if (bound[sec] || !matches[sec]) return;
+				var match = matches[sec], key = match.slice(match.indexOf(':') + 1);
+				if (active.indexOf(key) < 0) return;
+				var exact = match.indexOf('exact:') === 0;
+				rows.push(E('div', { 'class': 'pks-bar' }, [
+					E('strong', {}, [ sec + ' · ' + label(key) ]),
+					E('span', {}, [ exact ? _('Ручная ссылка совпадает') : _('Совпадает только имя, ссылка отличается') ]),
+					button(exact ? _('Включить автообновление') : _('Проверить замену'), function() { confirmChange(sec, key); })
+				]));
+			});
+			if (!active.some(Boolean))
+				rows.push(E('small', {}, [ _('Нажмите «Обновить сейчас», чтобы получить ноды из подписок. Для привязки имя должно быть уникальным в подписке.') ]));
 			return E('div', {}, rows);
 		}
 	};
@@ -326,7 +378,7 @@ function renderNodesPanel(st, save) {
 			E('td', {}, [ E('span', { 'class': 'pks-chip' }, [ proto + ' · ' + String(n.net).toUpperCase() ]) ]),
 			E('td', { 'class': 'pks-mono' }, [ String(n.host) ]),
 			E('td', { 'class': 'pks-mono pks-r' }, [ String(n.port) ]),
-			urls.visible ? E('td', {}, [ urls.cell(i) ]) : ''
+			E('td', {}, [ urls.cell(i) ])
 		]));
 	});
 
@@ -365,7 +417,7 @@ function renderNodesPanel(st, save) {
 					E('th', {}, _('Протокол')),
 					E('th', {}, _('Хост / IP')),
 					E('th', { 'class': 'pks-r' }, _('Порт')),
-					urls.visible ? E('th', {}, _('Секции URL')) : ''
+					E('th', {}, _('Секции URL'))
 				])),
 				tbody
 			]))
@@ -652,11 +704,61 @@ return view.extend({
 
 		/* ---- статус + кнопка + таблица (вне формы) ---- */
 		var statusBox = E('div', { 'id': 'podkop-status' }, renderStatusInner(status));
-		var page = this;
-		function saveBindings(value) {
-			if (value) uci.set('podkop_sub', 'config', 'url_bindings', value);
-			else uci.unset('podkop_sub', 'config', 'url_bindings');
-			return onSyncNow.call(page);
+		function saveBindings(action, sec, key, expected, revision) {
+			var messages = {
+				created: _('Секция создана, автообновление включено.'),
+				copied: _('Секция создана с ручной ссылкой.'),
+				detached: _('Автообновление отключено. Секция и ссылка сохранены.'),
+				bound: _('Автообновление включено.'),
+				stale: _('Настройки изменились или есть неприменённые правки. Проверьте секцию и обновите страницу.'),
+				missing: _('Нода больше не найдена в активном списке. Обновите подписки.'),
+				invalid: _('Проверьте имя секции и данные привязки.'),
+				exists: _('Имя уже занято секцией или привязкой. Выберите другое.'),
+				busy: _('Сейчас выполняется другая операция. Повторите позже.'),
+				preflight: _('Podkop не подтвердил импорт ссылки. Изменения не применены.'),
+				rollback: _('Операцию не удалось завершить. Прежняя конфигурация восстановлена.'),
+				recovery: _('Не удалось подтвердить восстановление. Проверьте Podkop и DNS.'),
+				failed: _('Не удалось сохранить изменения. Проверьте конфигурацию.')
+			};
+			function wait(ticket, left) {
+				if (!ticket || !left) throw new Error();
+				return new Promise(function(resolve) { window.setTimeout(resolve, 1500); })
+					.then(function() { return callAssignStatus(ticket).catch(function() { return { running: true }; }); })
+					.then(function(r) { return r.running ? wait(ticket, left - 1) : r.result; });
+			}
+			ui.showModal(_('Секции URL'), [
+				E('p', { 'class': 'spinning' }, [ _('Проверка и сохранение настроек Podkop…') ])
+			]);
+			return callAssign(action, sec, key, expected, revision)
+				.then(function(r) { return wait(r.ticket, 120); })
+				.then(function(code) {
+					if (!messages[code]) throw new Error();
+					return callStatus().then(function(res) {
+						ui.hideModal();
+						refreshPanels(res);
+						var ok = ['created', 'copied', 'bound', 'detached'].indexOf(code) !== -1;
+						var content = [ sec + ' · ' + messages[code] ];
+						if (code === 'created' || code === 'copied')
+							content.push(' ', E('a', { 'href': L.url('admin', 'services', 'podkop'), 'target': '_blank',
+								'rel': 'noopener' }, [ _('Настроить маршрутизацию в Podkop') ]));
+						ui.addNotification(null, E('p', {}, content), ok ? 'info' : 'danger');
+					});
+				}).catch(function() {
+					ui.hideModal();
+					ui.addNotification(null, E('p', {}, [ _('Не удалось получить результат. Проверьте состояние секции перед повтором.') ]), 'danger');
+				});
+		}
+		function refreshPanels(res) {
+			dom.content(statusBox, renderStatusInner(res));
+			var old = document.getElementById('podkop-nodes-panel');
+			if (!old || !old.parentNode) return;
+			var filter = old.querySelector('.pks-flt'), updated = renderNodesPanel(res, saveBindings);
+			old.parentNode.replaceChild(updated, old);
+			if (filter && filter.value) {
+				var input = updated.querySelector('.pks-flt');
+				input.value = filter.value;
+				input.dispatchEvent(new Event('input'));
+			}
 		}
 		var nodesBox = renderNodesPanel(status, saveBindings);
 
@@ -712,10 +814,7 @@ return view.extend({
 				ui.hideModal();
 				res = res || {};
 
-				dom.content(statusBox, renderStatusInner(res));
-				var newNodes = renderNodesPanel(res, saveBindings);
-				var old = document.getElementById('podkop-nodes-panel');
-				if (old && old.parentNode) old.parentNode.replaceChild(newNodes, old);
+				refreshPanels(res);
 
 				if (res.running)
 					ui.addNotification(null, E('p', {}, [ _('Синхронизация всё ещё выполняется. Обновите страницу через минуту, чтобы увидеть результат.') ]), 'info');

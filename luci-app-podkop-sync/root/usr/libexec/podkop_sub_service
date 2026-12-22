@@ -17,7 +17,7 @@
 ROOT="${PODKOP_SUB_ROOT:-}"
 # Версия плагина (показывается в LuCI). Должна совпадать с PKG_VERSION в
 # Makefile — за этим следит tests/test_sync.py.
-VERSION="1.4.0"
+VERSION="1.5.0"
 # Номер сборки: GitHub Actions подставляет сюда и в PKG_RELEASE порядковый номер
 # запуска, чтобы каждая сборка была «новее» предыдущей и opkg обновлял пакет
 # поверх без удаления. «dev» — файлы выложены вручную (dev-deploy.sh).
@@ -336,6 +336,132 @@ acquire_lock() {
 }
 release_lock() { rm -rf "$LOCK"; }
 
+# Локальная операция из LuCI. Клиент передаёт ключ, но не саму ссылку.
+# У неё свой результат: время, отчёт и состояние последнего sync остаются прежними.
+assignment_current() {
+	[ -z "$(uci -q changes podkop)" ] && [ -z "$(uci -q changes podkop_sub)" ] || return 1
+	[ "$(uci -q get podkop_sub.config.url_bindings)" = "$BINDINGS" ] || return 1
+	[ "$action" != detach ] || return 0
+	[ "$(uci -q get podkop_sub.config.section || echo main)" = "$SECTION" ] || return 1
+	read_current_links "$SECTION" "$WORK/current"
+	cmp -s "$WORK/main" "$WORK/current" || return 1
+	[ "$(uci -q get "podkop.$SECTION.proxy_config_type")" = urltest ] || return 1
+	if [ "$action" = bind ]; then
+		url_target "$dest" && [ "$(uci -q get "$path.proxy_string")" = "$previous" ]
+	else
+		! uci -q get "$path" >/dev/null
+	fi
+}
+
+save_binding() {
+	[ "$(uci -q get podkop_sub.config.url_bindings)" = "$BINDINGS" ] || return 1
+	[ "$next" != "$BINDINGS" ] || return 0
+	[ -z "$(uci -q changes podkop_sub)" ] || return 1
+	if [ -n "$next" ]; then
+		uci -q set "podkop_sub.config.url_bindings=$next" || return 1
+	else
+		uci -q delete podkop_sub.config.url_bindings || return 1
+	fi
+	uci -q commit podkop_sub || { uci -q revert podkop_sub; return 1; }
+}
+
+write_assignment() {
+	if [ -n "$create" ]; then
+		uci -q set "$path=section" && uci -q set "$path.connection_type=proxy" &&
+			uci -q set "$path.proxy_config_type=url" || return 1
+	fi
+	uci -q set "$path.proxy_string=$link" && uci -q commit podkop
+}
+
+restore_assignment() {
+	# Никогда не удаляем пользовательскую секцию. Вновь созданную убираем
+	# только при откате и только если за время reload её никто не менял.
+	[ -z "$(uci -q changes podkop)" ] || return 1
+	[ -n "$written" ] && [ "$(uci -q show "$path")" = "$written" ] || return 1
+	if [ -n "$create" ]; then
+		uci -q delete "$path" || return 1
+	elif [ -n "$previous" ]; then
+		uci -q set "$path.proxy_string=$previous" || return 1
+	else
+		uci -q delete "$path.proxy_string" || return 1
+	fi
+	uci -q commit podkop || { uci -q revert podkop; return 1; }
+	[ "$reload" = 0 ] || { podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns; }
+}
+
+do_assign() {
+	local action="$1" dest="$2" key="$3" expected="$4" revision="$5"
+	local path="podkop.$dest" next="" item previous="" link digest create="" written reload=0
+	case "$dest" in ''|*[!a-zA-Z0-9_]*) echo invalid; return 1 ;; esac
+	case "$action" in
+		create|copy)
+			case "$dest" in [a-zA-Z]*) ;; *) echo invalid; return 1 ;; esac
+			[ "${#dest}" -le 32 ] || { echo invalid; return 1; }
+			create="$dest" ;;
+		bind|detach) ;;
+		*) echo invalid; return 1 ;;
+	esac
+	load_cfg
+	[ "$(url_hash "$BINDINGS")" = "$revision" ] && [ "${#revision}" = 64 ] || { echo stale; return 1; }
+	case "$BINDINGS" in *[!a-zA-Z0-9_.%:~\ -]*) echo invalid; return 1 ;; esac
+	for item in $BINDINGS; do
+		if [ "${item%%:*}" = "$dest" ]; then
+			[ -z "$create" ] || { echo exists; return 1; }
+		else
+			next="${next:+$next }$item"
+		fi
+	done
+	if [ "$action" = detach ]; then
+		assignment_current && save_binding || { echo stale; return 1; }
+		echo detached; return 0
+	fi
+	case "$key" in ''|*[!a-zA-Z0-9_.%:~-]*) echo invalid; return 1 ;; esac
+	[ "$dest" != "$SECTION" ] || { echo exists; return 1; }
+	if [ -n "$create" ] && uci -q get "$path" >/dev/null; then echo exists; return 1; fi
+	read_current_links "$SECTION" "$WORK/main"
+	link=$(build_catalog "$MANAGED_DIR/$SECTION.sources" "$(origins_file "$SECTION")" |
+		awk -F '\t' -v k="$key" '$1==k { print $3 }')
+	[ -n "$link" ] && grep -qxF -- "$link" "$WORK/main" || { echo missing; return 1; }
+	digest=$(url_hash "$link")
+	[ "${#digest}" = 64 ] || { echo invalid; return 1; }
+	if [ "$action" != copy ]; then next="${next:+$next }$dest:$key:$digest"; fi
+	if [ "$action" = bind ]; then
+		url_target "$dest" || { echo stale; return 1; }
+		config_get previous "$dest" proxy_string
+		[ "$(url_hash "$previous")" = "$expected" ] || { echo stale; return 1; }
+		if [ "$previous" = "$link" ]; then
+			assignment_current && save_binding || { echo stale; return 1; }
+			echo bound; return 0
+		fi
+	fi
+
+	printf '%s\t%s\n' "$dest" "$link" > "$WORK/urls.new" || { echo failed; return 1; }
+	sh "$ROOT/usr/libexec/podkop_sub_dryrun" "$SECTION" "$WORK/main" "$WORK/dry.json" "" "$WORK/urls.new" "$create" >/dev/null 2>&1 &&
+		"$PYTHON" "$PARSER" --check-urls "$WORK/dry.json" "$WORK/urls.new" >/dev/null 2>&1 ||
+		{ echo preflight; return 1; }
+	assignment_current || { echo stale; return 1; }
+	podkop_should_run && ! podkop_stopped && reload=1
+	trap '' INT TERM HUP
+	write_assignment || { uci -q revert podkop; echo failed; return 1; }
+	written=$(uci -q show "$path")
+	if { [ "$reload" = 0 ] || { podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns; }; } &&
+	   save_binding; then
+		case "$action" in create) echo created ;; copy) echo copied ;; *) echo bound ;; esac
+		return 0
+	fi
+	if restore_assignment; then echo rollback; else echo recovery; fi
+	return 1
+}
+
+cmd_assign() {
+	acquire_lock || { echo busy; return 2; }
+	trap 'rm -rf "$WORK"; release_lock' EXIT
+	trap 'exit 1' INT TERM HUP
+	rm -rf "$WORK"
+	(umask 077; mkdir "$WORK") || { echo failed; return 1; }
+	do_assign "$@"
+}
+
 # Набор нод без имён (#фрагмент) и без учёта порядка: podkop имя ноды не
 # использует, поэтому перезапуск нужен, только если изменился этот набор.
 # Публичный ключ, SNI, short id, адрес и порт — часть ссылки ДО «#», так что
@@ -362,7 +488,7 @@ cmd_sync() {
 		log warn "sync is already running — skipped"
 		return 2
 	fi
-	trap 'release_lock; rm -rf "$WORK"' EXIT
+	trap 'rm -rf "$WORK"; release_lock' EXIT
 	trap 'exit 1' INT TERM
 	do_sync
 }
@@ -1100,15 +1226,21 @@ cmd_status() {
 	# Собираем ноды секции и считаем РЕАЛЬНОЕ количество (а не сохранённое
 	# last_count) — так счётчик всегда совпадает с таблицей.
 	# Разбор ссылки на имя/протокол/хост/порт делает main.js (decodeURIComponent).
-	local nodes_json="" cnt=0 keys="" targets="" bindings catalog
+	local nodes_json="" cnt=0 keys="" targets="" matches="" bindings catalog
 	config_get bindings config url_bindings ""
 	catalog=$(build_catalog "$MANAGED_DIR/$SECTION.sources" "$(origins_file "$SECTION")")
 	status_target() {
-		local value digest
+		local value digest match
 		url_target "$1" || return 0
 		config_get value "$1" proxy_string
 		digest=$(url_hash "$value")
 		[ "${#digest}" = 64 ] || return 0
+		# Точное совпадение приоритетнее имени. Совпадение имени лишь
+		# подсказка для ручного подтверждения, никогда не автоназначение.
+		if [ -n "$catalog" ] && [ -n "$value" ] && [ "$(printf '%s' "$value" | tr -d '\001-\037\177')" = "$value" ]; then
+			match=$(printf '%s\n' "$value" "$catalog" | "$PYTHON" "$PARSER" --url-match 2>/dev/null)
+		fi
+		[ -z "$match" ] || matches="${matches:+$matches,}\"$1\":\"$match\""
 		targets="${targets:+$targets,}\"$1\":\"$digest\""
 	}
 	status_add() {
@@ -1157,12 +1289,12 @@ cmd_status() {
 	podkop_installed || hasp="false"
 	# пока идёт синхронизация, podkop перезапускается — состояние покажем по её окончании
 	[ "$running" = "true" ] || route="$(route_state)"
-	printf '{"running":%s,"podkop":%s,"route":"%s","version":"%s","status":"%s","message":"%s","last_update":%s,"count":%s,"sub":%s,"manual":%s,"section":"%s","stats":"%s","nodes":[%s],"node_keys":[%s],"url_targets":{%s},"url_bindings":"%s"}\n' \
+	printf '{"running":%s,"podkop":%s,"route":"%s","version":"%s","status":"%s","message":"%s","last_update":%s,"count":%s,"sub":%s,"manual":%s,"section":"%s","stats":"%s","nodes":[%s],"node_keys":[%s],"url_targets":{%s},"url_bindings":"%s","url_matches":{%s},"url_revision":"%s"}\n' \
 		"$running" "$hasp" "$route" "$VERSION-$([ "$RELEASE" = dev ] && echo dev || echo "r$RELEASE")" \
 		"$(printf '%s' "$st" | json_escape)" \
 		"$(printf '%s' "$ms" | json_escape)" \
 		"${up:-0}" "$cnt" "${sub:-0}" "${man:-0}" "$(printf '%s' "$SECTION" | json_escape)" \
-		"$(printf '%s' "$stats" | json_escape)" "$nodes_json" "$keys" "$targets" "$(printf '%s' "$bindings" | json_escape)"
+		"$(printf '%s' "$stats" | json_escape)" "$nodes_json" "$keys" "$targets" "$(printf '%s' "$bindings" | json_escape)" "$matches" "$(url_hash "$bindings")"
 }
 
 # ---------------------------------------------------------------------------
@@ -1390,6 +1522,7 @@ cmd_sections() {
 
 # ---------------------------------------------------------------------------
 case "$1" in
+	assign)      shift; cmd_assign "$@" ;;
 	sync)        shift; if [ "$#" = 0 ] && from_crond; then exit 0; fi; cmd_sync "$@" ;;
 	schedule_mode) schedule_mode ;;
 	schedule_status) schedule_status ;;

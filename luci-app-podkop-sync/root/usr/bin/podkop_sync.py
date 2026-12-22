@@ -738,6 +738,25 @@ def render_links(nodes, deduplicate=True, origins=None, stats=None):
 
 # --------------------------------------------------------------------------
 
+def url_match(stream):
+    """Точное совпадение или подсказка по имени, без передачи ссылки в LuCI."""
+    target = stream.readline().rstrip("\n")
+    if not target.startswith(("vless://", "hy2://", "hysteria2://")):
+        return ""
+    name = unq(target.partition("#")[2], plus=False).strip()
+    candidates = []
+    for line in stream:
+        row = line.rstrip("\n").split("\t")
+        if len(row) != 3 or not re.fullmatch(r"[a-f0-9]{64}:[A-Za-z0-9_.%~-]+", row[0]):
+            continue
+        key, _, link = row
+        if target == link:
+            return "exact:" + key
+        if name and unq(link.partition("#")[2], plus=False) == name:
+            candidates.append(key)
+    return "name:" + candidates[0] if len(candidates) == 1 else ""
+
+
 def matches_outbound(link, ob):
     node = node_from_uri(link)
     if not node or ob["server"] != node["address"] or int(ob["server_port"]) != int(node["port"]):
@@ -810,11 +829,15 @@ def main():
     ap.add_argument("--hy2", action="store_true", help="Включить Hysteria 2 (TLS, h3)")
     ap.add_argument("--no-vless", action="store_true", help="Не импортировать VLESS из подписок")
     ap.add_argument("--stats", metavar="FILE", help="Сохранить счётчики импорта в JSON")
+    ap.add_argument("--url-match", action="store_true")
     ap.add_argument("--check-urls", nargs=2, metavar=("CONFIG", "URLS"))
     ap.add_argument("--check-hy2", nargs=2, metavar=("CONFIG", "LINKS"))
     ap.add_argument("--order", help="Сохранить порядок без закрепления SNI")
     args = ap.parse_args()
     stats = ImportStats()
+    if args.url_match:
+        print(url_match(sys.stdin))
+        return 0
     if args.check_urls:
         return 0 if check_import(*args.check_urls) else 1
     if args.check_hy2:

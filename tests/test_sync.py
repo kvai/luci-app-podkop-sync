@@ -225,7 +225,7 @@ class SyncEnv(unittest.TestCase):
         self.write_db({
             "podkop": {"main": {".type": "section", "proxy_config_type": "urltest"}},
             "podkop_sub": {"config": {".type": "podkop_sub", "enabled": "1", "section": "main",
-                                      "preserve_manual": "1", "cron": "24",
+                                      "preserve_manual": "1", "cron": "24", "hy2": "0",
                                       "url": ["https://sub.test/one"]}},
         })
         self.sub("one", N1 + "\n" + N2 + "\n")
@@ -458,6 +458,44 @@ class SyncTests(SyncEnv):
         self.set_opt("podkop_sub", "config", "manual_nodes", "")    # и убрали из поля
         self.sync()
         self.assertEqual(self.links(), [N1, N2])
+
+    def test_default_presets_independent_and_custom(self):
+        def link(i, name):
+            return N1.split("#")[0].replace(":443", ":" + str(4400 + i)) + "#" + name
+
+        names = ["🇷🇺 A", "рОССия", "БС-7", "Обходы белых списков", "Белые списки", "ManualRule"]
+        self.sub("one", "\n".join([N1] + [link(i, name) for i, name in enumerate(names)]))
+        self.set_opt("podkop_sub", "config", "exclude_names", "manualrule")
+        for mode, count in [(None, 1), ("ru", 4), ("bs", 3), ("none", 6), ("both", 1)]:
+            if mode:
+                self.set_opt("podkop_sub", "config", "exclude_presets", mode)
+            self.assertEqual(self.sync(), 0, self.status())
+            self.assertEqual(len(self.links()), count, mode)
+            self.assertIn(N1, self.links())
+            self.assertNotIn("ManualRule", "".join(self.links()))
+
+    def test_exclude_before_dedup_and_empty_guard(self):
+        twin = N1.split("#")[0] + "#A"
+        self.sub("one", twin + "\n" + N1 + "\n" + N2)
+        self.set_opt("podkop_sub", "config", "exclude_names", "  аБв  \n a \n дВа\n")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.links(), [N1])
+        stats = json.loads(self.read_db()["podkop_sub"]["config"]["last_stats"])
+        self.assertEqual(stats["excluded_names"], [N2.split("#")[1]])
+        self.assertEqual(stats["protocols"]["vless"]["excluded"], 1)
+        self.assertEqual(stats["protocols"]["vless"]["duplicates"], 1)
+        self.set_opt("podkop_sub", "config", "exclude_names", "А\na\nодин")
+        self.assertNotEqual(self.sync(), 0)
+        self.assertIn("исключены", self.status()[1])
+        self.assertEqual((self.links(), self.reloads()), ([N1], 1))
+
+    def test_exclusions_leave_manual_and_external_alone(self):
+        external = N1.replace(":443", ":9443")
+        self.set_opt("podkop", "main", "urltest_proxy_links", [external])
+        self.set_opt("podkop_sub", "config", "manual_nodes", N1)
+        self.set_opt("podkop_sub", "config", "exclude_names", "один")
+        self.assertEqual(self.sync(), 0)
+        self.assertCountEqual(self.links(), [N1, N2, external])
 
     def test_deduplicate_option(self):
         twin = N1.split("#")[0] + "#Twin"
@@ -1045,6 +1083,32 @@ PYTHON
         self.assertEqual(self.log("curl.log"), before)
         self.assertEqual((self.tv(), self.reloads()), (N2, 2))
 
+    def test_deleted_section_detach_then_force(self):
+        self.assertEqual(self.assign("create", "Video"), "created")
+        d = self.read_db()
+        del d["podkop"]["Video"]
+        self.write_db(d)
+        self.assertEqual(self.sync(), 0)
+        self.assertIn("URL Video", self.status()[1])
+        self.assertEqual(self.assign("detach", "Video"), "detached")
+        self.assertEqual(self.run_svc("sync", "force").returncode, 0)
+        st = self.info()
+        self.assertNotIn("Video", st["message"] + st["url_bindings"])
+        self.assertNotIn("Video", self.read_db()["podkop"])
+        self.assertIn("tv:", st["url_bindings"])
+
+    def test_excluded_binding_keeps_updating(self):
+        self.set_opt("podkop_sub", "config", "exclude_names", "один")
+        changed = N1.replace(":443", ":8443")
+        self.sub("one", changed + "\n" + N2)
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual((self.links(), self.tv()), ([N2], changed))
+        self.assertEqual(self.status()[0], "ok")
+        self.assertNotIn("PBK_ONE", str(self.info()))
+        self.set_opt("podkop_sub", "config", "exclude_names", "")
+        self.assertEqual(self.sync(), 0)
+        self.assertCountEqual(self.links(), [N2, changed])
+
     def test_copy_and_adopt(self):
         self.assertEqual(self.assign("copy", "Video"), "copied")
         st = self.info()
@@ -1372,6 +1436,17 @@ class ProtectionTests(SyncEnv):
         self.assertEqual(self.reloads(), n + 1)
         self.assertIn("Podkop не работал — перезапущен", self.status()[1])
 
+    def test_sync_finishing_during_status_requires_fresh_read(self):
+        lock = os.path.join(self.root, "tmp", "podkop_sub.lock")
+        os.mkdir(lock)
+        with open(os.path.join(lock, "pid"), "w") as f:
+            f.write(str(os.getpid()))
+        # Завершение после чтения отчёта, но до перечисления нод Podkop.
+        with open(os.path.join(self.root, "lib", "functions.sh"), "a") as f:
+            f.write('config_load() { __PKG="$1"; if [ "$1" = podkop ]; then release_lock; fi; }\n')
+        self.assertTrue(json.loads(self.run_svc("status").stdout)["running"])
+        self.assertFalse(json.loads(self.run_svc("status").stdout)["running"])
+
     def test_status_reports_running_sync(self):
         self.assertFalse(json.loads(self.run_svc("status").stdout)["running"])
         lock = os.path.join(self.root, "tmp", "podkop_sub.lock")
@@ -1514,7 +1589,7 @@ class RouteStateTests(SyncEnv):
 
     def test_no_dns_answer_is_not_reported_as_working(self):
         self.flag("dns_dead")
-        self.assertEqual(self.route(), "direct")
+        self.assertEqual(self.route(), "dns_error")
 
     def test_crashed_singbox(self):
         self.flag("no_singbox")
@@ -1529,6 +1604,84 @@ class RouteStateTests(SyncEnv):
         os.remove(os.path.join(self.stub, "bin", "podkop"))
         self.assertEqual(self.route(), "none")
 
+    def live(self):
+        return json.loads(self.run_svc("route").stdout)
+
+    def test_lightweight_route_does_not_read_nodes(self):
+        self.assertEqual(self.live(), dict(route="podkop", running=False, recovery="", seconds=0))
+        self.assertEqual(self.log("curl.log"), [])
+        self.assertEqual(self.podkop_commits(), 0)
+        self.flag("dns_real")
+        self.assertEqual(self.live()["route"], "direct")
+        self.flag("dns_dead")
+        self.assertEqual(self.live()["route"], "dns_error")
+
+    def test_dns_header_is_not_a_direct_answer(self):
+        self._script(os.path.join(self.stub, "bin", "nslookup"),
+                     '#!/bin/sh\necho "Server: 127.0.0.1"\necho "Address: 127.0.0.1:53"\necho "SERVFAIL"\n')
+        self.assertEqual(self.live()["route"], "dns_error")
+
+    def test_restart_timing_is_not_sync_duration(self):
+        import time
+        lock = Path(self.root, "tmp/podkop_sub.lock")
+        lock.mkdir()
+        (lock / "pid").write_text(str(os.getpid()))
+        self.assertEqual(self.live()["route"], "podkop")
+        up = Path("/proc/uptime")
+        now = int(float(up.read_text().split()[0])) if up.exists() else int(time.time())
+        (lock / "restart").write_text(str(now - 9) + "\n")
+        self.flag("no_singbox")
+        st = self.live()
+        self.assertEqual((st["route"], st["recovery"]), ("restarting", "measuring"))
+        self.assertTrue(st["running"])
+        self.assertGreaterEqual(st["seconds"], 9)
+
+    def test_success_and_unchanged_sync(self):
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.live()["recovery"], "confirmed")
+        self.assertEqual(json.loads(self.run_svc("status").stdout)["recovery"], "confirmed")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.live()["recovery"], "")
+        self.assertEqual(self.reloads(), 1)
+
+    def test_old_recovery_note_expires(self):
+        # На свежем CI-раннере uptime может быть меньше пяти минут.
+        svc = Path(self.root) / "timed_service"
+        svc.write_text(Path(SERVICE).read_text().replace("route_clock() {", "route_clock() { echo 500; return;"))
+        (Path(self.root) / "tmp/podkop_sub.recovery").write_text("confirmed 12 199\n")
+        st = json.loads(subprocess.check_output(["sh", svc, "route"], env=self.env))
+        self.assertEqual((st["recovery"], st["seconds"]), ("", 0))
+
+    def test_stopped_sync_does_not_time_a_restart(self):
+        self.flag("no_singbox")
+        self.set_opt("dhcp", "@dnsmasq[0]", "server", ["192.0.2.53"])
+        self.assertEqual(self.sync(), 0)
+        st = self.live()
+        self.assertEqual((st["route"], st["recovery"], self.reloads()), ("stopped", "", 0))
+
+    def test_dns_timeout_never_reloads_or_rolls_back(self):
+        self.flag("dns_dead")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(len(self.log("nslookup.log")), 6)
+        self.assertEqual(self.live()["recovery"], "unconfirmed")
+        self.assertEqual(self.live()["route"], "dns_error")
+        self.assertEqual((self.reloads(), self.log("initd.log"), self.links()), (1, [], [N1, N2]))
+
+    def test_waits_until_fakeip(self):
+        self._script(os.path.join(self.stub, "bin", "nslookup"), """#!/bin/sh
+echo probe >> "$STUB/nslookup.log"
+echo "Name: fakeip.podkop.fyi"
+case $(wc -l < "$STUB/nslookup.log" | tr -d ' ') in
+  1) exit 1 ;;
+  2) echo "Address: 192.0.2.31" ;;
+  *) echo "Address 1: 198.19.0.5" ;;
+esac
+""")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(len(self.log("nslookup.log")), 3)
+        self.assertEqual(self.live()["recovery"], "confirmed")
+        self.assertEqual(self.reloads(), 1)
+
     def test_not_checked_while_sync_is_running(self):
         os.makedirs(os.path.join(self.root, "tmp", "podkop_sub.lock"))
         with open(os.path.join(self.root, "tmp", "podkop_sub.lock", "pid"), "w") as f:
@@ -1540,6 +1693,18 @@ class RouteStateTests(SyncEnv):
 
 
 class PackageManagerTests(SyncEnv):
+    def test_upgrade_enables_hy2_only_once(self):
+        body = Path(PKG, "etc/uci-defaults/luci-app-podkop-sync").read_text()
+        script = body[body.index("migrate_hy2()"):body.index("migrate_hy2 || exit 1")] + "migrate_hy2"
+        env = dict(self.env, PATH=self.env["PODKOP_SUB_PATH"])
+        before = self.read_db()
+        subprocess.run(["sh", "-c", script], env=env, check=True)
+        before["podkop_sub"]["config"].update(hy2="1", hy2_default_applied="1")
+        self.assertEqual(self.read_db(), before)
+        self.set_opt("podkop_sub", "config", "hy2", "0")
+        subprocess.run(["sh", "-c", script], env=env, check=True)
+        self.assertEqual(self.read_db()["podkop_sub"]["config"]["hy2"], "0")
+
     def test_cleanup_covers_both_package_managers(self):
         with open(os.path.join(PKG, "etc", "uci-defaults", "luci-app-podkop-sync"), encoding="utf-8") as f:
             src = f.read()
@@ -1696,6 +1861,18 @@ PY
         self.assertNotIn("private", status)
         self.assertEqual(json.loads(status)["nodes"][1], "hy2://hidden@h.example.net:443#Hello")
         self.assertEqual(self.reloads(), 1)
+
+    def test_hy2_default_with_and_without_import_support(self):
+        d = self.read_db()
+        del d["podkop_sub"]["config"]["hy2"]
+        self.write_db(d)
+        self.flag("old")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.links(), [N1])
+        self.assertIn("пропущена", self.status()[1])
+        self.flag("old", False)
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.links(), [N1, self.HY])
 
     def test_default_and_old(self):
         self.set_opt("podkop_sub", "config", "hy2", "0")

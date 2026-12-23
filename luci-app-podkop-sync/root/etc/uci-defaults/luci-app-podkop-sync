@@ -10,6 +10,23 @@
 # podkop_sub.apk-new. Копию пакетных умолчаний убираем, чтобы не копилась на flash.
 rm -f /etc/config/podkop_sub-opkg /etc/config/podkop_sub.apk-new
 
+# До 1.6.0 пакет сам записывал hy2=0. Включаем один раз и сохраняем
+# последующие решения пользователя. Не коммитим чужие изменения.
+migrate_hy2() {
+	[ "$(uci -q get podkop_sub.config)" = podkop_sub ] || return 1
+	[ "$(uci -q get podkop_sub.config.hy2_default_applied)" != 1 ] || return 0
+	local pending
+	pending=$(uci -q changes podkop_sub) || return 1
+	[ -z "$pending" ] || return 1
+	uci -q set podkop_sub.config.hy2=1 &&
+		uci -q set podkop_sub.config.hy2_default_applied=1 &&
+		uci -q commit podkop_sub && return 0
+	uci -q revert podkop_sub.config.hy2_default_applied
+	uci -q revert podkop_sub.config.hy2
+	return 1
+}
+migrate_hy2 || exit 1
+
 # включить служебный init-скрипт (таймер procd)
 if [ -x /etc/init.d/podkop_sub ]; then
 	/etc/init.d/podkop_sub enable

@@ -10,7 +10,7 @@ case "$1" in
 		# объявляем методы (конфиг читается из UCI). У sync необязательный urltest:
 		# человек согласился перевести целевую секцию podkop в режим URLTest.
 		# check_update/update/update_status — обновление самого плагина из GitHub Release.
-		echo '{ "assign": { "action": "", "dest": "", "key": "", "expected": "", "revision": "" }, "assign_status": { "ticket": "" }, "sync": { "urltest": false }, "status": {}, "update_cron": {}, "cron_status": {}, "check_update": {}, "update": {}, "update_status": {} }'
+		echo '{ "assign": { "action": "", "dest": "", "key": "", "expected": "", "revision": "" }, "assign_status": { "ticket": "" }, "sync": { "urltest": false }, "status": {}, "route": {}, "update_cron": {}, "cron_status": {}, "check_update": {}, "update": {}, "update_status": {} }'
 		;;
 	call)
 		case "$2" in
@@ -69,6 +69,7 @@ case "$1" in
 				done
 				"$SVC" status
 				;;
+			route) "$SVC" route ;;
 			status)
 				"$SVC" status
 				;;

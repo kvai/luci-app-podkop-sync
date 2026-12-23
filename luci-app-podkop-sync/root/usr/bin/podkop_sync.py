@@ -682,35 +682,69 @@ def apply_sticky(nodes, current_links, health, section, assume_working=False,
 # Дедуп, генерация ссылок
 # --------------------------------------------------------------------------
 
+def unique_nodes(nodes, stats=None):
+    # Из копий одного сервера оставляем одну — на месте первой. Какую именно,
+    # не должно зависеть от порядка выдачи, иначе имя прыгало бы между
+    # скачиваниями. Предпочтение, по убыванию важности:
+    #   1) копия из профиля, где этот сервер один (там имя — имя сервера, а не
+    #      группы вроде «Авто | Лучший сервер» или балансировщика с «приманкой»);
+    #   2) копия с именем, которое встречается реже;
+    #   3) при прочих равных — по самому имени.
+    freq = defaultdict(int)
+    for node in nodes:
+        freq[node["raw_remark"]] += 1
+    best, order = {}, []
+    for node in nodes:
+        sig = _node_signature(node)
+        if sig not in best:
+            best[sig] = node
+            order.append(sig)
+        else:
+            # при равной редкости выбор тоже не должен зависеть от порядка выдачи
+            if stats:
+                stats.add(node.get("protocol", "vless"), "duplicates")
+            old = best[sig]
+            a, b = node["raw_remark"], old["raw_remark"]
+            if (node.get("group_size", 1), freq[a], b) < (old.get("group_size", 1), freq[b], a):
+                best[sig] = node
+    return [best[sig] for sig in order]
+
+
+def filter_profiles(nodes, rules, deduplicate, stats, extra_path):
+    """Фильтруем имена профилей до выбора представителя группы дублей."""
+    kept, blocked = [], []
+    for node in nodes:
+        name = node["raw_remark"].casefold()
+        (blocked if any(rule in name for rule in rules) else kept).append(node)
+    if not blocked:
+        return kept, []
+
+    # Старые привязки URL продолжают получать ссылки вне основного списка.
+    if deduplicate:
+        blocked = unique_nodes(blocked, stats)
+    if extra_path:
+        sources = []
+        extras = render_links(blocked, False, sources)
+        with open(extra_path, "w", encoding="utf-8") as f:
+            for src, link in zip(sources, extras):
+                f.write("%d\t%s\n" % (src, link))
+
+    # Копии, сохранившиеся в обычных профилях, учитываем только как дубли.
+    active = {_node_signature(n) for n in kept} if deduplicate else set()
+    names = []
+    for node in blocked:
+        shared = _node_signature(node) in active
+        stats.add(node.get("protocol", "vless"), "duplicates" if shared else "excluded")
+        if not shared:
+            names.append(encode_fragment(node["raw_remark"]))
+    return kept, names
+
+
 def render_links(nodes, deduplicate=True, origins=None, stats=None):
     """origins — список, в который (если передан) кладутся номера источников
     для каждой выданной ссылки, в том же порядке."""
     if deduplicate:
-        # Из копий одного сервера оставляем одну — на месте первой. Какую именно,
-        # не должно зависеть от порядка выдачи, иначе имя прыгало бы между
-        # скачиваниями. Предпочтение, по убыванию важности:
-        #   1) копия из профиля, где этот сервер один (там имя — имя сервера, а не
-        #      группы вроде «Авто | Лучший сервер» или балансировщика с «приманкой»);
-        #   2) копия с именем, которое встречается реже;
-        #   3) при прочих равных — по самому имени.
-        freq = defaultdict(int)
-        for node in nodes:
-            freq[node["raw_remark"]] += 1
-        best, order = {}, []
-        for node in nodes:
-            sig = _node_signature(node)
-            if sig not in best:
-                best[sig] = node
-                order.append(sig)
-            else:
-                # при равной редкости выбор тоже не должен зависеть от порядка выдачи
-                if stats:
-                    stats.add(node.get("protocol", "vless"), "duplicates")
-                old = best[sig]
-                a, b = node["raw_remark"], old["raw_remark"]
-                if (node.get("group_size", 1), freq[a], b) < (old.get("group_size", 1), freq[b], a):
-                    best[sig] = node
-        nodes = [best[sig] for sig in order]
+        nodes = unique_nodes(nodes, stats)
 
     links = []
     for node in nodes:
@@ -828,6 +862,8 @@ def main():
                     help="Имя секции podkop (для тегов выходов sing-box)")
     ap.add_argument("--hy2", action="store_true", help="Включить Hysteria 2 (TLS, h3)")
     ap.add_argument("--no-vless", action="store_true", help="Не импортировать VLESS из подписок")
+    ap.add_argument("--exclude", help="Файл подстрок для исключения из URLTest")
+    ap.add_argument("--excluded-origins", help="Отдельный источник для действующих привязок URL")
     ap.add_argument("--stats", metavar="FILE", help="Сохранить счётчики импорта в JSON")
     ap.add_argument("--url-match", action="store_true")
     ap.add_argument("--check-urls", nargs=2, metavar=("CONFIG", "URLS"))
@@ -919,6 +955,17 @@ def main():
         with open(args.order, encoding="utf-8") as f:
             keep_current_order(nodes, f)
 
+    # После закрепления параметров, до выбора представителя группы дублей.
+    # Одинаковый сервер может входить и в обычный, и в исключённый профиль.
+    excluded_names = []
+    if args.exclude:
+        with open(args.exclude, encoding="utf-8") as f:
+            rules = {line.strip().casefold() for line in f if line.strip()}
+        if rules and nodes:
+            nodes, excluded_names = filter_profiles(nodes, rules, not args.all, stats, args.excluded_origins)
+            if not nodes:
+                print("Все ноды исключены", file=sys.stderr)
+
     origins = [] if args.origins else None
     links = render_links(nodes, deduplicate=not args.all, origins=origins, stats=stats)
     if args.stick:
@@ -928,7 +975,11 @@ def main():
         print("Отключено по протоколу: %d" % disabled, file=sys.stderr)
     if args.stats:
         with open(args.stats, "w", encoding="utf-8") as f:
-            json.dump(stats.report(), f, separators=(",", ":"))
+            report = stats.report()
+            if excluded_names:
+                # Только кодированные названия, объём отчёта UCI ограничен.
+                report["excluded_names"] = [n for n in excluded_names if len(n) <= 240][:64]
+            json.dump(report, f, separators=(",", ":"))
     if args.origins:
         try:
             with open(args.origins, "w", encoding="utf-8") as f:

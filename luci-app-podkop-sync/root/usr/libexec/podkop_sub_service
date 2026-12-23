@@ -17,7 +17,7 @@
 ROOT="${PODKOP_SUB_ROOT:-}"
 # Версия плагина (показывается в LuCI). Должна совпадать с PKG_VERSION в
 # Makefile — за этим следит tests/test_sync.py.
-VERSION="1.5.0"
+VERSION="1.6.0"
 # Номер сборки: GitHub Actions подставляет сюда и в PKG_RELEASE порядковый номер
 # запуска, чтобы каждая сборка была «новее» предыдущей и opkg обновлял пакет
 # поверх без удаления. «dev» — файлы выложены вручную (dev-deploy.sh).
@@ -32,6 +32,7 @@ PARSER="$ROOT/usr/bin/podkop_sync.py"
 # не TMPDIR: это стандартная переменная окружения, её читают дочерние процессы
 WORK="$ROOT/tmp/podkop_sub"
 LOCK="$ROOT/tmp/podkop_sub.lock"
+RECOVERY="$ROOT/tmp/podkop_sub.recovery"
 
 log() { logger -t podkop_sub -p "daemon.$1" "$2"; }
 
@@ -73,13 +74,15 @@ load_cfg() {
 	config_get ENABLED      config enabled         "1"
 	config_get SECTION      config section         "main"
 	config_get VLESS        config vless            "1"
-	config_get HY2          config hy2              "0"
+	config_get HY2          config hy2              "1"
 	config_get DEDUP        config deduplicate      "1"
 	config_get PRESERVE     config preserve_manual  "1"
 	config_get STICKY       config sticky          "1"
 	config_get CRON         config cron            "24"
 	config_get USER_AGENT   config user_agent      "v2rayNG/1.9.5"
 	config_get MANUAL       config manual_nodes    ""
+	config_get EXCLUDE      config exclude_names   ""
+	config_get PRESETS      config exclude_presets "both"
 	config_list_foreach config url add_url
 }
 
@@ -209,7 +212,7 @@ url_target() {
 	[ "$type" = section ] && [ "$mode" = url ] && [ "$kind" = proxy ]
 }
 
-# Только однозначные пары имя + подписка, действительно попавшие в MAIN.
+# Только однозначные пары имя + подписка из переданного реестра.
 # Ручные ссылки никогда не становятся источниками.
 build_catalog() {
 	[ -s "$1" ] && [ -s "$2" ] || return 0
@@ -386,7 +389,7 @@ restore_assignment() {
 		uci -q delete "$path.proxy_string" || return 1
 	fi
 	uci -q commit podkop || { uci -q revert podkop; return 1; }
-	[ "$reload" = 0 ] || { podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns; }
+	[ "$reload" = 0 ] || { reload_podkop && wait_singbox && ensure_dns; }
 }
 
 do_assign() {
@@ -444,7 +447,7 @@ do_assign() {
 	trap '' INT TERM HUP
 	write_assignment || { uci -q revert podkop; echo failed; return 1; }
 	written=$(uci -q show "$path")
-	if { [ "$reload" = 0 ] || { podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns; }; } &&
+	if { [ "$reload" = 0 ] || { reload_podkop && wait_singbox && ensure_dns; }; } &&
 	   save_binding; then
 		case "$action" in create) echo created ;; copy) echo copied ;; *) echo bound ;; esac
 		return 0
@@ -459,7 +462,9 @@ cmd_assign() {
 	trap 'exit 1' INT TERM HUP
 	rm -rf "$WORK"
 	(umask 077; mkdir "$WORK") || { echo failed; return 1; }
+	rm -f "$RECOVERY"
 	do_assign "$@"
+	finish_recovery "$?"
 }
 
 # Набор нод без имён (#фрагмент) и без учёта порядка: podkop имя ноды не
@@ -490,7 +495,9 @@ cmd_sync() {
 	fi
 	trap 'rm -rf "$WORK"; release_lock' EXIT
 	trap 'exit 1' INT TERM
+	rm -f "$RECOVERY"
 	do_sync
+	finish_recovery "$?"
 }
 
 do_sync() {
@@ -669,12 +676,23 @@ do_sync() {
 					done ;;
 			esac
 		fi
-		if ! "$PYTHON" "$PARSER" $hyflag $vflag --stats "$WORK/stats.json" --transports "$transports" --origins "$WORK/origins.sub" $pflag $sflag $parts > "$links" 2>"$WORK/err.log"; then
+		printf '%s\n' "$EXCLUDE" > "$WORK/exclude" || return 1
+		case "$PRESETS" in
+			both|ru) printf '%s\n' '🇷🇺' 'Россия' >> "$WORK/exclude" || return 1 ;;
+		esac
+		case "$PRESETS" in
+			both|bs) printf '%s\n' 'БС-' 'белых списков' 'белые списки' >> "$WORK/exclude" || return 1 ;;
+		esac
+		if ! "$PYTHON" "$PARSER" $hyflag $vflag --exclude "$WORK/exclude" --excluded-origins "$WORK/excluded.sub" --stats "$WORK/stats.json" --transports "$transports" --origins "$WORK/origins.sub" $pflag $sflag $parts > "$links" 2>"$WORK/err.log"; then
 			set_status "error" "Ошибка парсера. Список НЕ изменён." ""
 			log err "parser failed"
 			return 1
 		fi
 		count=$(count_lines "$links")
+		if [ "$count" = 0 ] && grep -q '^Все ноды исключены' "$WORK/err.log"; then
+			set_status "error" "Все ноды подписок исключены. Список НЕ изменён. Проверьте исключения." ""
+			return 1
+		fi
 		if [ "$count" = 0 ] && grep -q '^Отключено по протоколу:' "$WORK/err.log"; then
 			set_status "error" "После выбора протоколов в подписках нет подходящих нод. Список НЕ изменён.$hynote" ""
 			return 1
@@ -804,6 +822,10 @@ do_sync() {
 
 	local url_changes=0 next_bindings=""
 	build_catalog "$WORK/sources" "$origins" > "$WORK/catalog"
+	# Исключённые имена нужны только для уже привязанных URL, не для main.origins.
+	if [ -s "$WORK/excluded.sub" ]; then
+		build_catalog "$WORK/sources" "$WORK/excluded.sub" >> "$WORK/catalog"
+	fi
 	if ! plan_urls; then
 		set_status "error" "Не удалось подготовить привязки URL. Конфиг не изменён." ""
 		return 1
@@ -827,7 +849,7 @@ do_sync() {
 		elif podkop_should_run && ! singbox_running; then
 			# список не менялся, но sing-box не работает — поднимаем
 			log warn "sing-box is not running — reloading podkop"
-			if podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns; then
+			if reload_podkop && wait_singbox && ensure_dns; then
 				upnote=" Podkop не работал — перезапущен."
 			else
 				set_status "error" "Список нод не менялся, но podkop не запускается — проверьте: logread -e podkop. $summary" "$total"
@@ -860,7 +882,7 @@ do_sync() {
 				rjnote="podkop остановлен"
 			elif podkop_should_run && ! singbox_running; then
 				log warn "sing-box is not running — reloading podkop with the current list"
-				podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns \
+				reload_podkop && wait_singbox && ensure_dns \
 					&& rjnote="podkop не работал и перезапущен на прежнем списке" \
 					|| rjnote="podkop НЕ работает и на прежнем списке — проверьте: logread -e podkop"
 			fi
@@ -941,7 +963,7 @@ do_sync() {
 		# Метка в логе: причину отказа ищем только среди строк после неё.
 		local mark="reload-$$-$(date +%s)"
 		logger -t podkop_sub "$mark"
-		if podkop reload >/dev/null 2>&1 && wait_singbox; then
+		if reload_podkop && wait_singbox; then
 			rnote=" Podkop перезапущен."
 			DNS_FIXED=0
 			if ensure_dns; then
@@ -971,7 +993,7 @@ do_sync() {
 				if [ -f "$WORK/origins.old" ]; then cp "$WORK/origins.old" "$(origins_file "$SECTION")"; else rm -f "$(origins_file "$SECTION")"; fi
 				total=$(count_lines "$cur")
 				[ "$switch" = 1 ] && modeback=1
-				if podkop reload >/dev/null 2>&1 && wait_singbox && ensure_dns; then
+				if reload_podkop && wait_singbox && ensure_dns; then
 					if [ "$switch" = 1 ] && [ "$total" -eq 0 ]; then
 						# прежних нод не было: не поднялся именно режим URLTest с новыми
 						# нодами — набор не запоминаем, причина могла быть не в нём
@@ -1075,6 +1097,7 @@ podkop_stopped() {
 ensure_dns() {
 	podkop_dns_active && return 0
 	log warn "dnsmasq does not point to sing-box — full podkop restart"
+	begin_recovery
 	"$ROOT/etc/init.d/podkop" restart >/dev/null 2>&1
 	wait_singbox 40 || return 1
 	local i=0
@@ -1087,22 +1110,110 @@ ensure_dns() {
 	return 1
 }
 
-# Куда сейчас уходит трафик сети — для плитки «Статус» в интерфейсе:
-#   podkop  — DNS роутера отвечает поддельными адресами sing-box: трафик идёт через Podkop
-#   direct  — sing-box работает, но DNS идёт мимо него: трафик идёт напрямую, мимо VPN
-#   down    — Podkop должен работать, а sing-box не запущен
-#   stopped — Podkop остановлен штатно
-#   none    — Podkop не установлен
-# Проверка настоящая: спрашиваем у dnsmasq служебное имя Podkop и смотрим, вернулся ли
-# адрес из диапазона FakeIP (198.18.0.0/15). Так же проверяет себя диагностика Podkop.
+# Смотрим только адреса ответа. Строка Address до Name относится к DNS-серверу.
+# Нет ответа, SERVFAIL и NXDOMAIN не означают, что трафик пошёл напрямую.
 route_state() {
 	podkop_installed || { echo none; return; }
-	podkop_stopped && { echo stopped; return; }
-	singbox_running || { echo down; return; }
-	case "$(nslookup -timeout=2 fakeip.podkop.fyi 127.0.0.1 2>/dev/null | sed -n 's/^Address[^:]*: *\(198\.1[89]\.[0-9.]*\).*/\1/p' | head -n 1)" in
-		198.18.*|198.19.*) echo podkop ;;
-		*) echo direct ;;
-	esac
+	if ! singbox_running; then
+		if podkop_stopped; then echo stopped; else echo down; fi
+		return
+	fi
+	nslookup -timeout=2 fakeip.podkop.fyi 127.0.0.1 2>/dev/null | awk '
+		/^Name[[:space:]]*:/ { answer=1; next }
+		answer && /^Address([[:space:]]+[0-9]+)?:/ {
+			sub(/^[^:]*:[[:space:]]*/, "")
+			if ($1 ~ /^198\.(18|19)\.[0-9]+\.[0-9]+$/) fake=1
+			else if ($1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ || $1 ~ /^[a-fA-F0-9:]*:[a-fA-F0-9:]+$/) real=1
+		}
+		END { print fake ? "podkop" : (real ? "direct" : "dns_error") }'
+}
+
+# Монотонные секунды: сам Podkop корректирует системное время через NTP.
+route_clock() {
+	local up rest
+	if [ -r /proc/uptime ] && read -r up rest < /proc/uptime; then
+		echo "${up%%.*}"
+	else
+		date +%s
+	fi
+}
+
+begin_recovery() {
+	# Повторный запуск при восстановлении DNS или откате входит в тот же замер.
+	[ -s "$LOCK/restart" ] || route_clock > "$LOCK/restart"
+}
+
+reload_podkop() {
+	begin_recovery
+	podkop reload >/dev/null 2>&1
+}
+
+# Дополнительная проверка только после завершения записи и возможного отката.
+# Не влияет на код возврата операции, не вызывает restart и не пишет на flash.
+finish_recovery() {
+	local result="$1" start now attempt=0 state=unconfirmed
+	if [ -s "$LOCK/restart" ]; then
+		read -r start < "$LOCK/restart"
+		while [ "$attempt" -lt 6 ]; do
+			case "$(route_state)" in
+				podkop) state=confirmed; break ;;
+				dns_error|direct) ;;
+				*) break ;;
+			esac
+			attempt=$((attempt + 1))
+			[ "$attempt" -ge 6 ] || sleep 1
+		done
+		now=$(route_clock)
+		printf '%s %s %s\n' "$state" "$((now - start))" "$now" > "$LOCK/result" &&
+			mv "$LOCK/result" "$RECOVERY"
+	fi
+	return "$result"
+}
+
+# При применении настроек в самом Podkop нет блокировки Sync.
+external_restart() {
+	[ -z "$ROOT" ] || return 1
+	ps w | awk '
+		{
+			for (i=5; i<=8 && i<NF; i++)
+				if (($i=="/usr/bin/podkop" || $i=="/etc/init.d/podkop") &&
+				    $(i+1) ~ /^(start|restart|reload)$/) found=1
+		}
+		END { exit !found }'
+}
+
+# Общие поля лёгкого RPC и полного статуса. Время внешнего перезапуска
+# оценивает LuCI по первому наблюдению, у Sync есть точная метка старта.
+route_snapshot() {
+	local pid start finished
+	running=false; route=""; recovery=""; seconds=0
+	if [ -r "$LOCK/pid" ] && pid=$(cat "$LOCK/pid") && kill -0 "$pid" 2>/dev/null; then
+		running=true
+	fi
+	if [ "$running" = true ] && [ -s "$LOCK/restart" ]; then
+		read -r start < "$LOCK/restart"
+		route=restarting; recovery=measuring; seconds=$(($(route_clock) - start))
+	elif external_restart; then
+		route=restarting
+	elif [ "$running" = false ] || [ "$1" = live ]; then
+		route=$(route_state)
+		if [ "$running" = false ] && [ -r "$RECOVERY" ]; then
+			read -r recovery seconds finished < "$RECOVERY"
+			case "$recovery" in confirmed|unconfirmed) ;; *) recovery="" ;; esac
+			case "$finished" in ''|*[!0-9]*) recovery="" ;; esac
+			case "$seconds" in ''|*[!0-9]*) recovery="" ;; esac
+			# Не показывать при новом посещении старый результат за прошлые сутки.
+			if [ -z "$recovery" ] || [ "$(($(route_clock) - finished))" -gt 300 ]; then
+				recovery=""; seconds=0
+			fi
+		fi
+	fi
+}
+
+cmd_route() {
+	local running route recovery seconds
+	route_snapshot live
+	printf '{"running":%s,"route":"%s","recovery":"%s","seconds":%s}\n' "$running" "$route" "$recovery" "$seconds"
 }
 
 # sing-box должен подняться после reload и НЕ упасть сразу: считаем его живым,
@@ -1213,6 +1324,11 @@ run_timer() {
 # status — JSON для UI: статус + разобранные ноды выбранной секции
 # ---------------------------------------------------------------------------
 cmd_status() {
+	# Сначала проверяем, идёт ли обновление. Пока собирается таблица,
+	# sync может записать новый отчёт и снять блокировку. В этом случае
+	# LuCI должна запросить итог повторно, а не показать прошлый отчёт.
+	local running route recovery seconds hasp=true
+	route_snapshot full
 	config_load podkop_sub
 	config_get SECTION config section "main"
 	local st ms up sub man stats
@@ -1282,19 +1398,16 @@ cmd_status() {
 	case "$sub" in ''|*[!0-9]*) sub=0 ;; esac
 	case "$man" in ''|*[!0-9]*) man=0 ;; esac
 
-	local running="false" lpid
-	lpid=$(cat "$LOCK/pid" 2>/dev/null)
-	[ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null && running="true"
-	local hasp="true" route=""
-	podkop_installed || hasp="false"
-	# пока идёт синхронизация, podkop перезапускается — состояние покажем по её окончании
-	[ "$running" = "true" ] || route="$(route_state)"
-	printf '{"running":%s,"podkop":%s,"route":"%s","version":"%s","status":"%s","message":"%s","last_update":%s,"count":%s,"sub":%s,"manual":%s,"section":"%s","stats":"%s","nodes":[%s],"node_keys":[%s],"url_targets":{%s},"url_bindings":"%s","url_matches":{%s},"url_revision":"%s"}\n' \
+	podkop_installed || hasp=false
+	if [ "$running" = false ] && [ -d "$LOCK" ]; then
+		route_snapshot full
+	fi
+	printf '{"running":%s,"podkop":%s,"route":"%s","version":"%s","status":"%s","message":"%s","last_update":%s,"count":%s,"sub":%s,"manual":%s,"section":"%s","stats":"%s","nodes":[%s],"node_keys":[%s],"url_targets":{%s},"url_bindings":"%s","url_matches":{%s},"url_revision":"%s","recovery":"%s","seconds":%s}\n' \
 		"$running" "$hasp" "$route" "$VERSION-$([ "$RELEASE" = dev ] && echo dev || echo "r$RELEASE")" \
 		"$(printf '%s' "$st" | json_escape)" \
 		"$(printf '%s' "$ms" | json_escape)" \
 		"${up:-0}" "$cnt" "${sub:-0}" "${man:-0}" "$(printf '%s' "$SECTION" | json_escape)" \
-		"$(printf '%s' "$stats" | json_escape)" "$nodes_json" "$keys" "$targets" "$(printf '%s' "$bindings" | json_escape)" "$matches" "$(url_hash "$bindings")"
+		"$(printf '%s' "$stats" | json_escape)" "$nodes_json" "$keys" "$targets" "$(printf '%s' "$bindings" | json_escape)" "$matches" "$(url_hash "$bindings")" "$recovery" "$seconds"
 }
 
 # ---------------------------------------------------------------------------
@@ -1528,6 +1641,7 @@ case "$1" in
 	schedule_status) schedule_status ;;
 	timer) run_timer "$2" ;;
 	update_cron) cmd_update_cron ;;
+	route)       cmd_route ;;
 	status)      cmd_status ;;
 	sections)    cmd_sections ;;
 	check_deps)  check_deps ;;
@@ -1536,7 +1650,7 @@ case "$1" in
 	update_run)    cmd_update_run "$2" ;;
 	update_status) cmd_update_status ;;
 	*)
-		echo "usage: $0 {sync|update_cron|status|sections|check_deps|check_update|update|update_status}" >&2
+		echo "usage: $0 {sync|update_cron|status|route|sections|check_deps|check_update|update|update_status}" >&2
 		exit 1
 		;;
 esac

@@ -13,6 +13,7 @@ var callSync = rpc.declare({ object: 'luci.podkop_sub', method: 'sync', params: 
 var callAssign = rpc.declare({ object: 'luci.podkop_sub', method: 'assign',
 	params: [ 'action', 'dest', 'key', 'expected', 'revision' ] });
 var callAssignStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'assign_status', params: [ 'ticket' ] });
+var callRoute = rpc.declare({ object: 'luci.podkop_sub', method: 'route', nobatch: true });
 var callStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'status' });
 var callCronStatus = rpc.declare({ object: 'luci.podkop_sub', method: 'cron_status' });
 /* обновление самого плагина из GitHub Release */
@@ -67,6 +68,8 @@ function fmtTime(epoch) {
 /* scoped-стили: theme-agnostic (rgba-оверлеи + currentColor), работают в
    тёмной и светлой теме LuCI без знания её палитры. */
 var PKS_CSS =
+	'.pks-route{font-size:13px;margin:6px 0;line-height:1.45}' +
+	'.pks-route-note{font-size:12px;opacity:.8;margin-top:3px}' +
 	'.pks-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:.4rem 0 .6rem}' +
 	'.pks-tile{background:rgba(128,128,128,.12);border-radius:8px;padding:10px 14px}' +
 	'.pks-tile .l{font-size:12px;opacity:.7}' +
@@ -101,6 +104,12 @@ var PKS_CSS =
 	'.pks-r{text-align:right}' +
 	'.pks-mono{font-family:monospace;opacity:.85}' +
 	'.pks-chip{font-family:monospace;font-size:11px;opacity:.85;background:rgba(128,128,128,.15);border:1px solid rgba(128,128,128,.28);border-radius:4px;padding:1px 6px;white-space:nowrap}' +
+	'.pks-presets{display:flex;flex-wrap:wrap;gap:8px}' +
+	'.pks-presets button{display:inline-flex;align-items:center;gap:6px;border-radius:20px;padding:6px 12px;border:1px solid rgba(128,128,128,.5);background:transparent;color:inherit;cursor:pointer;font:inherit}' +
+	'.pks-presets button[aria-pressed=true]{background:#17664f;border-color:#17664f;color:white}' +
+	'.pks-presets button:focus-visible{outline:2px solid #399cda;outline-offset:3px}' +
+	'.pks-presets button::before{content:"+";font-weight:bold}' +
+	'.pks-presets button[aria-pressed=true]::before{content:"✓"}' +
 	'.pks-dot{width:8px;height:8px;border-radius:50%;display:inline-block;vertical-align:middle;margin-right:7px}' +
 	'.pks-set{margin-top:1.2rem;border-top:1px solid rgba(128,128,128,.22);padding-top:.3rem}' +
 	'.pks-set>summary{cursor:pointer;font-size:15px;font-weight:500;padding:8px 0;list-style:none}' +
@@ -144,20 +153,47 @@ function renderCronError(initial) {
 	return box;
 }
 
+/* Храним оба переключателя в одном штатном поле LuCI. Явное none
+   сохраняет отключение обоих правил даже после обновления пакета. */
+function renderPresets(section, index, value) {
+	var field = form.Value.prototype.renderWidget.call(this, section, index, value);
+	var mode = value || this.default, option = this;
+	var selected = { ru: mode === 'both' || mode === 'ru', bs: mode === 'both' || mode === 'bs' };
+	function preset(key, label, title) {
+		return E('button', {
+			'type': 'button', 'title': title, 'aria-pressed': String(selected[key]),
+			'disabled': option.readonly || option.map.readonly || null,
+			'click': function() {
+				selected[key] = !selected[key];
+				this.setAttribute('aria-pressed', String(selected[key]));
+				var next = selected.ru ? (selected.bs ? 'both' : 'ru') : (selected.bs ? 'bs' : 'none');
+				option.getUIElement(section).setValue(next);
+				field.dispatchEvent(new Event('change', { bubbles: true }));
+			}
+		}, [ label ]);
+	}
+	return E('div', { 'class': 'pks-presets', 'role': 'group', 'aria-label': _('Исключения нод') }, [
+		E('div', { 'style': 'display:none' }, [ field ]),
+		preset('ru', _('🇷🇺 Россия'), _('Исключать названия с флагом 🇷🇺 или словом «Россия»')),
+		preset('bs', _('Белые списки'), _('Исключать «БС-», «белые списки» и «белых списков»'))
+	]);
+}
+
 function renderImportStats(raw) {
 	var stats;
 	try { stats = JSON.parse(raw); } catch (e) { return ''; }
 	if (!stats || !stats.protocols) return '';
 	var names = { vless: 'VLESS', hy2: 'Hysteria 2', hysteria: 'Hysteria',
 		ss: 'Shadowsocks', vmess: 'VMess', trojan: 'Trojan', other: _('Другие') };
-	var reasons = { disabled: _('отключено'), unsupported: _('протокол не поддерживается'),
+	var reasons = { excluded: _('по исключениям'), disabled: _('отключено'), unsupported: _('протокол не поддерживается'),
 		invalid: _('неподходящие параметры'), transport: _('транспорт не поддерживается') };
-	var rows = [], total = 0, selected = 0, duplicates = 0, skipped = 0;
+	var rows = [], total = 0, selected = 0, duplicates = 0, skipped = 0, excluded = 0;
 	Object.keys(names).forEach(function(key) {
 		var r = stats.protocols[key];
 		if (!r || !r.received) return;
 		var notes = [];
 		total += r.received;
+		excluded += r.excluded || 0;
 		selected += r.selected || 0;
 		duplicates += r.duplicates || 0;
 		Object.keys(reasons).forEach(function(reason) {
@@ -169,11 +205,21 @@ function renderImportStats(raw) {
 			notes.join(', ') || '—' ].map(function(value) { return E('td', {}, [ String(value) ]); })));
 	});
 	if (!rows.length) return '';
+	var namesOut = (stats.excluded_names || []).map(function(name) {
+		try { return decodeURIComponent(name); } catch (e) { return name; }
+	});
 	return E('details', { 'class': 'pks-import' }, [
 		E('summary', { 'style': 'cursor:pointer;margin-top:10px' }, [
 			_('Разбор подписок · профилей %d · выходов %d · дублей %d · пропущено %d · отобрано %d')
-				.format(stats.profiles, total, duplicates, skipped, selected)
+				.format(stats.profiles, total, duplicates, skipped, selected) +
+				(excluded ? _(' · исключено %d').format(excluded) : '')
 		]),
+		excluded ? E('details', {}, [
+			E('summary', { 'style': 'cursor:pointer;margin:8px 0' },
+				[ _('Исключено из URLTest · %d').format(excluded) ]),
+			E('ul', {}, namesOut.map(function(name) { return E('li', {}, [ name ]); })),
+			namesOut.length < excluded ? _('Часть имён не вошла в отчёт.') : ''
+		]) : '',
 		E('div', { 'class': 'pks-scroll' }, E('table', { 'class': 'pks-tbl' }, [
 			E('thead', {}, E('tr', {}, [ _('Протокол'), _('Выходы'), _('Дубли'), _('Отобрано'), _('Причины пропуска') ]
 				.map(function(label) { return E('th', {}, [ label ]); }))),
@@ -186,38 +232,114 @@ function renderImportStats(raw) {
 	]);
 }
 
-function renderStatusInner(st) {
+function recoveryNote(st) {
+	if (st.recovery === 'confirmed' && st.route === 'podkop')
+		return _('Podkop восстановлен за %s с').format(st.seconds);
+	if (st.recovery === 'unconfirmed' && st.route !== 'podkop')
+		return _('После перезапуска не удалось подтвердить FakeIP за %s с').format(st.seconds);
+	return '';
+}
+
+/* Один опрос для плитки и открытого диалога. Список нод и форму не трогаем. */
+function routeMonitor(initial) {
+	var box = E('div', { 'class': 'pks-route', 'title': _('Проверка DNS роутера по ответу FakeIP. Не проверяет соединение с каждым сайтом.') });
+	var pending = null, revision = 0, observed = null, estimate = '', expires = 0, manual = false;
+	var labels = {
+		podkop: ['#3fb950', _('Трафик через Podkop')],
+		direct: ['#f85149', _('Трафик мимо Podkop, напрямую')],
+		dns_error: ['#e68a30', _('DNS не отвечает или не вернул адрес')],
+		down: ['#f85149', _('Sing-box не запущен')],
+		stopped: ['#8b949e', _('Podkop остановлен')],
+		none: ['#8b949e', _('Podkop не установлен')],
+		restarting: ['#d29922', _('Podkop перезапускается')],
+		unknown: ['#8b949e', _('Нет связи с роутером')],
+		checking: ['#8b949e', _('Проверка Podkop…')]
+	};
+
+	function show(st) {
+		var state = st.route || 'checking', item = labels[state] || labels.unknown;
+		var text = item[1], now = performance.now(), note = recoveryNote(st);
+		if (estimate && now >= expires) estimate = '';
+		if (state === 'restarting') {
+			estimate = '';
+			if (st.recovery === 'measuring') {
+				observed = null;
+				text += ' · ' + _('%s с').format(st.seconds);
+			} else {
+				/* Внешний restart замечаем только при следующем опросе. */
+				if (observed === null) observed = now;
+				text += ' · ≈' + _('%s с').format(Math.round((now - observed) / 1000));
+			}
+		} else {
+			if (st.running || state === 'stopped' || state === 'none') {
+				estimate = '';
+				observed = null;
+			}
+			if (observed !== null && now - observed > 120000) observed = null;
+			if (state === 'podkop' && observed !== null) {
+				expires = now + 300000;
+				estimate = _('Podkop восстановлен примерно за %s с').format(Math.round((now - observed) / 1000));
+				observed = null;
+			}
+			if (state === 'podkop' && estimate) note = estimate;
+		}
+		function paint(node) {
+			dom.content(node, [
+				E('span', { 'class': 'pks-dot', 'style': 'background:' + item[0] }), text,
+				note ? E('div', { 'class': 'pks-route-note' }, [ note ]) : ''
+			]);
+		}
+		paint(box);
+		var modal = document.getElementById('pks-route-modal');
+		if (modal) paint(modal);
+	}
+
+	function read() {
+		if (pending) return pending;
+		var id = revision;
+		pending = callRoute().catch(function() { return { route: 'unknown', running: true }; })
+			.then(function(st) {
+				pending = null;
+				if (!st || !st.route) st = { route: 'unknown', running: true };
+				if (id === revision) show(st);
+				return st;
+			});
+		return pending;
+	}
+
+	show(initial);
+	poll.add(function() {
+		if (!manual && !document.hidden) return read();
+	}, 3);
+	return {
+		box: box,
+		read: read,
+		manual: function(active) { manual = active; },
+		update: function(st) { revision++; show(st); }
+	};
+}
+
+function renderStatusInner(st, routeBox) {
 	st = st || {};
 	var ok = (st.status === 'ok'), err = (st.status === 'error'), warn = (st.status === 'warn');
 	var color = ok ? '#3fb950' : (err ? '#f85149' : (warn ? '#d29922' : '#8b949e'));
 	var label = ok ? _('OK') : (err ? _('Ошибка') : (warn ? _('Внимание') : _('не запускалось')));
-	/* куда сейчас идёт трафик сети: главное, что нужно знать после обновления подписки */
-	var routes = {
-		podkop:  [ '#3fb950', _('Трафик идёт через Podkop') ],
-		direct:  [ '#f85149', _('Трафик идёт мимо Podkop, напрямую') ],
-		down:    [ '#f85149', _('Podkop не запущен') ],
-		stopped: [ '#8b949e', _('Podkop остановлен') ]
-	};
-	var route = routes[st.route];
-
 	return [
 		E('div', { 'class': 'pks-tiles' }, [
 			pksTile(_('Всего нод'), String(st.count || 0)),
 			pksTile(_('Из подписки'), String(st.sub || 0)),
 			pksTile(_('Вручную'), String(st.manual || 0)),
 			E('div', { 'class': 'pks-tile' }, [
-				E('div', { 'class': 'l' }, [ _('Статус') ]),
+				E('div', { 'class': 'l' }, [ _('Синхронизация') ]),
 				E('div', { 'class': 'v', 'style': 'font-size:15px;display:flex;align-items:center;gap:7px' }, [
 					E('span', { 'class': 'pks-dot', 'style': 'background:' + color }), label
 				]),
-				route ? E('div', { 'style': 'font-size:12px;margin-top:3px;display:flex;align-items:center;gap:7px' }, [
-					E('span', { 'class': 'pks-dot', 'style': 'margin-right:0;flex:none;background:' + route[0] }), route[1]
-				]) : '',
+				routeBox,
 				E('div', { 'style': 'font-size:11px;opacity:.7;margin-top:2px' }, [ String(fmtTime(st.last_update)) ])
 			])
 		]),
 		E('div', { 'class': 'pks-cap' }, [
-			st.message ? String(st.message) + ' · ' : '',
+			st.message ? _('Последнее обновление') + ' · ' + String(st.message) + ' · ' : '',
 			_('секция') + ' ' + String(st.section || 'main')
 		]),
 		renderImportStats(st.stats)
@@ -251,7 +373,8 @@ function urlControls(st, save) {
 
 	function confirmChange(sec, key) {
 		var exact = key && matches[sec] === 'exact:' + key;
-		var msg = !key ? _('Отключить автообновление секции «%s»? Ссылка останется в Podkop.').format(sec)
+		var msg = !key && !targets[sec] ? _('Секция URL «%s» недоступна. Удалить её привязку из Sync?').format(sec)
+			: !key ? _('Отключить автообновление секции «%s»? Ссылка останется в Podkop.').format(sec)
 			: exact ? _('Ссылка в секции «%s» уже совпадает. Включить автообновление для «%s»?').format(sec, label(key))
 			: _('Заменить текущую ссылку в секции «%s» на «%s» и включить автообновление?').format(sec, label(key));
 		ui.showModal(_('Привязка URL'), [
@@ -339,7 +462,7 @@ function urlControls(st, save) {
 				var b = bound[sec], note = '';
 				if (!targets[sec]) note = _('Секция URL недоступна');
 				else if (targets[sec] !== b.hash) note = _('Ссылка изменена. Для замены назначьте ноду снова.');
-				else if (active.indexOf(b.key) < 0) note = _('Нет однозначного совпадения');
+				else if (active.indexOf(b.key) < 0) note = _('Нода вне активного списка или имя неоднозначно');
 				return E('div', { 'class': 'pks-bar' }, [
 					E('strong', {}, [ sec + ' ← ' + label(b.key) ]),
 					E('span', {}, [ note ]),
@@ -367,11 +490,10 @@ function urlControls(st, save) {
 function renderNodesPanel(st, save) {
 	var nodes = st.nodes, urls = urlControls(st, save);
 	nodes = Array.isArray(nodes) ? nodes : [];
-	var tbody = E('tbody', {}), hy2Count = 0;
+	var tbody = E('tbody', {});
 	nodes.forEach(function(link, i) {
 		var n = parseNode(link);
 		if (!n) return;
-		if (n.proto === 'Hysteria 2') hy2Count++;
 		var proto = n.proto.replace('VLESS · ', '');
 		tbody.appendChild(E('tr', {}, [
 			E('td', {}, [ E('span', { 'class': 'pks-dot', 'style': 'background:#3fb950' }), n.name ]),
@@ -388,14 +510,8 @@ function renderNodesPanel(st, save) {
 		'placeholder': _('Имя, хост или протокол'),
 		'style': 'width:230px;max-width:55%'
 	});
-	var hy2Filter = E('button', {
-		'type': 'button', 'class': 'btn cbi-button', 'aria-pressed': 'false',
-		'title': _('Показать только Hysteria 2. Нажмите ещё раз, чтобы снять фильтр.')
-	}, [ 'Hysteria 2 · ' + hy2Count ]);
 	function applyFilter() {
 		var q = filter.value.trim().toLowerCase(), shown = 0;
-		if (q === 'hy2' || q === 'hysteria2') q = 'hysteria 2';
-		hy2Filter.setAttribute('aria-pressed', String(q === 'hysteria 2'));
 		Array.prototype.forEach.call(tbody.children, function(tr) {
 			var ok = tr.textContent.toLowerCase().indexOf(q) > -1;
 			tr.style.display = ok ? '' : 'none';
@@ -404,11 +520,6 @@ function renderNodesPanel(st, save) {
 		cntPill.textContent = String(shown);
 	}
 	filter.addEventListener('input', applyFilter);
-	hy2Filter.addEventListener('click', function() {
-		filter.value = hy2Filter.getAttribute('aria-pressed') === 'true' ? '' : 'Hysteria 2';
-		applyFilter();
-	});
-
 	var body = tbody.children.length
 		? E('div', { 'class': 'pks-scroll' },
 			E('table', { 'class': 'pks-tbl' }, [
@@ -425,7 +536,7 @@ function renderNodesPanel(st, save) {
 
 	return E('div', { 'id': 'podkop-nodes-panel', 'class': 'pks-card' }, [
 		E('div', { 'class': 'pks-bar' }, [
-			E('span', { 'class': 't' }, _('Активные ноды')), cntPill, hy2Count ? hy2Filter : '', filter
+			E('span', { 'class': 't' }, _('Активные ноды')), cntPill, filter
 		]),
 		urls.summary(),
 		body
@@ -623,6 +734,18 @@ return view.extend({
 			  'По одной ссылке в строке.'));
 		o.placeholder = 'https://example.com/sub';
 
+		o = s.option(form.Value, 'exclude_presets', _('Исключения нод'),
+			_('Отмеченные группы исключаются из URLTest. Ручные ноды и привязки URL сохраняются. Чтобы применить, нажмите «Обновить сейчас».'));
+		o.default = 'both';
+		o.rmempty = false;
+		o.renderWidget = renderPresets;
+
+		o = s.option(form.TextValue, 'exclude_names', _('Другие исключения'),
+			_('По одной части названия в строке. Поиск без учёта регистра. Эти правила действуют независимо от кнопок.'));
+		o.rows = 2;
+		o.placeholder = _('Флаг или часть названия');
+		o.rmempty = true;
+
 		o = s.option(form.TextValue, 'manual_nodes', _('Ручные ноды'),
 			_('Вставьте свои серверы, по одной ссылке в строке — они ' +
 			  'добавляются в секцию наравне с нодами подписки и не затираются ' +
@@ -653,8 +776,8 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.Flag, 'hy2', _('Включить Hysteria 2'),
-			_('JSON версии 2 и ссылки hy2:// или hysteria2:// с SNI и ALPN h3. Перед записью Sync проверяет импорт в Podkop.'));
-		o.default = '0';
+			_('JSON версии 2 и ссылки hy2:// или hysteria2:// с SNI и ALPN h3. Если при первой проверке Podkop не подтвердит импорт, Sync пропустит Hysteria 2.'));
+		o.default = '1';
 		o.rmempty = false;
 
 		o = s.option(form.Flag, 'deduplicate', _('Удалять дубликаты серверов'));
@@ -703,12 +826,13 @@ return view.extend({
 		o.default = 'v2rayNG/1.9.5';
 
 		/* ---- статус + кнопка + таблица (вне формы) ---- */
-		var statusBox = E('div', { 'id': 'podkop-status' }, renderStatusInner(status));
+		var monitor = routeMonitor(status);
+		var statusBox = E('div', { 'id': 'podkop-status' }, renderStatusInner(status, monitor.box));
 		function saveBindings(action, sec, key, expected, revision) {
 			var messages = {
 				created: _('Секция создана, автообновление включено.'),
 				copied: _('Секция создана с ручной ссылкой.'),
-				detached: _('Автообновление отключено. Секция и ссылка сохранены.'),
+				detached: _('Привязка удалена из Sync.'),
 				bound: _('Автообновление включено.'),
 				stale: _('Настройки изменились или есть неприменённые правки. Проверьте секцию и обновите страницу.'),
 				missing: _('Нода больше не найдена в активном списке. Обновите подписки.'),
@@ -727,7 +851,8 @@ return view.extend({
 					.then(function(r) { return r.running ? wait(ticket, left - 1) : r.result; });
 			}
 			ui.showModal(_('Секции URL'), [
-				E('p', { 'class': 'spinning' }, [ _('Проверка и сохранение настроек Podkop…') ])
+				E('p', { 'class': 'spinning' }, [ _('Проверка и сохранение настроек Podkop…') ]),
+				E('div', { 'class': 'pks-route', 'id': 'pks-route-modal' })
 			]);
 			return callAssign(action, sec, key, expected, revision)
 				.then(function(r) { return wait(r.ticket, 120); })
@@ -738,10 +863,12 @@ return view.extend({
 						refreshPanels(res);
 						var ok = ['created', 'copied', 'bound', 'detached'].indexOf(code) !== -1;
 						var content = [ sec + ' · ' + messages[code] ];
+						if (recoveryNote(res)) content.push(' ' + recoveryNote(res));
 						if (code === 'created' || code === 'copied')
 							content.push(' ', E('a', { 'href': L.url('admin', 'services', 'podkop'), 'target': '_blank',
 								'rel': 'noopener' }, [ _('Настроить маршрутизацию в Podkop') ]));
-						ui.addNotification(null, E('p', {}, content), ok ? 'info' : 'danger');
+						ui.addNotification(null, E('p', {}, content),
+							!ok ? 'danger' : res.recovery === 'unconfirmed' ? 'warning' : 'info');
 					});
 				}).catch(function() {
 					ui.hideModal();
@@ -749,7 +876,8 @@ return view.extend({
 				});
 		}
 		function refreshPanels(res) {
-			dom.content(statusBox, renderStatusInner(res));
+			monitor.update(res);
+			dom.content(statusBox, renderStatusInner(res, monitor.box));
 			var old = document.getElementById('podkop-nodes-panel');
 			if (!old || !old.parentNode) return;
 			var filter = old.querySelector('.pks-flt'), updated = renderNodesPanel(res, saveBindings);
@@ -785,13 +913,14 @@ return view.extend({
 				if (!choice)
 					return CANCELLED;
 				ui.showModal(_('Обновление подписок…'), [
-					E('p', { 'class': 'spinning', 'id': 'pks-sync-note' }, _('Скачивание и разбор, подождите…'))
+					E('p', { 'class': 'spinning', 'id': 'pks-sync-note' }, _('Скачивание и разбор, подождите…')),
+					E('div', { 'class': 'pks-route', 'id': 'pks-route-modal' })
 				]);
 				return callSync(!!choice.urltest).then(function(res) { return res || {}; });
 			}).then(function(res) {
 				/* Синхронизация идёт на роутере отдельным процессом. Если она не успела
 				   за первые секунды (проверка конфига, перезапуск podkop — это до минуты),
-				   бэкенд отвечает running:true, и мы опрашиваем статус, пока она не
+				   бэкенд отвечает running:true, и мы опрашиваем лёгкий RPC, пока она не
 				   закончится. Каждый запрос короткий, поэтому таймаут LuCI не срабатывает.
 				   Во время перезапуска podkop отдельные запросы могут не пройти — это не
 				   ошибка, просто спрашиваем ещё раз. */
@@ -801,13 +930,19 @@ return view.extend({
 					dom.content(document.getElementById('pks-sync-note'),
 						_('Проверка и применение нового списка, podkop может перезапускаться. Обычно до минуты…'));
 					return new Promise(function(resolve) { window.setTimeout(resolve, 3000); })
-						.then(function() { return callStatus().catch(function() { return { running: true }; }); })
+						.then(function() { return monitor.read(); })
+						.then(function(st) {
+							if (st.running) return st;
+							return callStatus().catch(function() { return { running: true }; });
+						})
 						.then(function(st) { return waitFinish(st, left - 1); });
 				}
 				if (res === CANCELLED)
 					return res;
+				monitor.manual(true);
 				return waitFinish(res || {}, 60);
 			}).then(function(res) {
+				monitor.manual(false);
 				/* человек отказался — окно вопроса уже закрыто или ещё показывает причину */
 				if (res === CANCELLED)
 					return;
@@ -819,10 +954,12 @@ return view.extend({
 				if (res.running)
 					ui.addNotification(null, E('p', {}, [ _('Синхронизация всё ещё выполняется. Обновите страницу через минуту, чтобы увидеть результат.') ]), 'info');
 				else if (res.status === 'ok')
-					ui.addNotification(null, E('p', {}, [ String(res.message || _('Обновлено: %s нод.').format(res.count || 0)) ]), 'info');
+					ui.addNotification(null, E('p', {}, [ String(res.message || _('Обновлено: %s нод.').format(res.count || 0)) + ' ' + recoveryNote(res) ]),
+						res.recovery === 'unconfirmed' ? 'warning' : 'info');
 				else
 					ui.addNotification(null, E('p', {}, [ String(res.message || _('Обновление не удалось.')) ]), 'danger');
 			}).catch(function(e) {
+				monitor.manual(false);
 				ui.hideModal();
 				ui.addNotification(null, E('p', {}, [ _('Обновление не удалось') + ': ' + e ]), 'danger');
 			});

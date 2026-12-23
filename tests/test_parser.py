@@ -435,6 +435,30 @@ all_links = ps.render_links(ps.parse_input(json.dumps(data), hy2=False, stats=st
 check("all keeps duplicates and accounts for disabled protocol", len(all_links) == 3
       and stats.protocols["hy2"]["disabled"] == 1 and not stats.protocols["vless"].get("duplicates"))
 
+# Общий выход исключённой группы остаётся доступен в обычном профиле.
+profiles = [prof("БС-1", ["a.example.net", "b.example.net"]),
+            prof("Обходы белых списков", ["b.example.net"]),
+            prof("Обычный", ["a.example.net"]),
+            {"remarks": "🇷🇺 Проверка", "outbounds": [hysteria(1)]}]
+with tempfile.TemporaryDirectory() as tmp:
+    def write_input(name, content):
+        path = os.path.join(tmp, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return path
+
+    sub = write_input("data", json.dumps(profiles))
+    rules = write_input("rules", " 🇷🇺\nбс-\nБЕЛЫХ СПИСКОВ\n\n")
+    report = os.path.join(tmp, "stats")
+    for options, removed in [((), 2), (("--all",), 4)]:
+        out, _ = run_main("--exclude", rules, "--hy2", "--stats", report, *options, sub)
+        with open(report, encoding="utf-8") as f:
+            data = json.load(f)
+        check("excluded groups, shared VLESS and HY2 " + str(options),
+              len(out.splitlines()) == 1 and ps.unq(out.strip().split("#")[1]) == "Обычный"
+              and len(data["excluded_names"]) == removed
+              and data["protocols"]["hy2"]["excluded"] == 1)
+
 # URL-секция Podkop должна получить декодированный пароль Hysteria 2.
 url_hy = "hy2://demo%40key@h.example.net:443?alpn=h3&sni=s.example.net#Test"
 url_ob = dict(type="hysteria2", server="h.example.net", server_port=443, password="demo@key",
